@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🎬 videolens
+# 🎬 dsh-videolens
 
 **让只会读字的 AI，真正“看”得懂一条视频。**
 
