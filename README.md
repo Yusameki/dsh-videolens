@@ -1,0 +1,113 @@
+<div align="center">
+
+# 🎬 videolens
+
+**让只会读字的 AI，真正“看”得懂一条视频。**
+
+`yt-dlp` + `ffmpeg` + `faster-whisper` 串成一条流水线，
+产出一份**给模型读**的上下文包 —— 而不是给人看的字幕稿。
+
+![python](https://img.shields.io/badge/python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![ffmpeg](https://img.shields.io/badge/needs-ffmpeg-007808?style=flat-square&logo=ffmpeg&logoColor=white)
+![whisper](https://img.shields.io/badge/ASR-faster--whisper-8A2BE2?style=flat-square)
+![license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+
+</div>
+
+---
+
+## 这玩意儿解决什么
+
+你把一条视频甩给 AI，它多半只能回你一句“我没法看视频”。
+
+要么你自己看完再复述一遍，要么截几张图 —— 前者浪费你的时间，后者只能看到封面和标题。
+
+`videolens` 走另一条路：把视频**拆成模型能读的东西**。
+
+> ⚠️ **它不是转录工具。**
+> 目标是让模型理解内容，所以口播、弹幕、画面三路证据一起打包，
+> 最后只留一份 `context.md`。你不需要读它，模型需要。
+
+```
+  URL
+   │
+   ├─ yt-dlp ──► 元信息（标题/作者/简介/播放量）
+   │           ├─ 音频 ──► ffmpeg ──► 16 kHz mono PCM ──► faster-whisper ──► 带时间轴的口播
+   │           ├─ 视频 ──► ffmpeg ──► 抽帧拼图（一眼看完整条片的画面变化）
+   │           └─ 弹幕 ──► XML 解析 ──► 观众在说什么（往往比正文更真）
+   │
+   └─► context.md   ← 模型读这一份就够了
+```
+
+## 为什么弹幕也要抓
+
+口播告诉你 UP 想说什么，弹幕告诉你观众听成了什么。
+
+很多时候后者信息量更大：哪句被集体吐槽、哪个梗被反复刷、哪里其实没人看懂 —— 这些在正文里是看不见的。
+
+## 快速开始
+
+```bash
+# 依赖
+pip install faster-whisper numpy
+# 还要有 ffmpeg、yt-dlp 在 PATH 里
+
+# 跑
+python videolens.py "https://www.bilibili.com/video/BVxxxxxxxxx/"
+
+# 指定输出目录 / 语言 / 模型
+python videolens.py "https://youtu.be/xxxxxxxx" -o ./out/ep01 --lang auto --model small
+
+# 只要音频，不要画面（省流量）
+python videolens.py "URL" --no-video
+```
+
+跑完你会得到：
+
+```
+out/<id>/
+├── context.md        ← 模型读这个（元信息 + 口播 + 弹幕 + 画面说明）
+├── transcript.json   ← 结构化分段，方便二次处理
+├── transcript.md     ← 带时间轴的人读版
+├── danmaku.txt       ← 弹幕，按时间排序
+├── grid.png          ← 整条片子的抽帧总览图
+└── meta.json         ← yt-dlp 原始元数据
+```
+
+## 参数
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `-o, --out` | `./out/<id>` | 输出目录 |
+| `--lang` | `zh` | 转录语言，`auto` 自动识别 |
+| `--model` | `medium` | faster-whisper 模型名（`tiny`/`base`/`small`/`medium`/`large-v3`） |
+| `--model-dir` | 自动查找 | 指向本地已下载的 snapshot，避免联网下载 |
+| `--frames` | `24` | 总览图里放几帧，`0` 表示不抽帧 |
+| `--no-video` | 关 | 不下载视频（只要音频和转录） |
+| `--no-danmaku` | 关 | 不抓弹幕 |
+
+## 踩过的坑（都已内置规避）
+
+| 症状 | 原因 | 本仓库怎么处理 |
+| --- | --- | --- |
+| `Could not create temporary directory` | 沙箱/受限环境拒绝写系统临时目录 | 启动时把 `TMPDIR`/`TEMP`/`TMP` 重定向到输出目录下的 `.tmp/` |
+| `TypeError: open() got an unexpected keyword argument 'metadata_errors'` | 新版 faster-whisper 的 `av.open(...)` 与旧版 PyAV 不兼容 | **完全绕开 PyAV**：ffmpeg 解成 raw PCM，用 numpy 读进来直接喂 `transcribe(samples)` |
+| `Library cublas64_12.dll is not found` | 无 CUDA 环境却选了 GPU | 默认 `device="cpu", compute_type="int8"` |
+| 模型加载时 `ConnectTimeout` | 没网还要从 HuggingFace 下载 | 自动在本地 HF 缓存里找 `models--Systran--faster-whisper-<size>` snapshot |
+| 弹幕抓回来是解析不开的压缩体 | 直接 curl `comment.bilibili.com` 拿到的是 gzip 包装 | 走 yt-dlp 的 `--write-subs --sub-langs danmaku --sub-format xml` |
+| 写出来的中文文件读不了 | Windows 下手动 `open()` 默认 GBK | 所有输出显式 `encoding="utf-8"` |
+
+## 已知限制
+
+- 转录质量取决于音源；BGM 大声、多人抢话的片段会掉字。
+- 日语腔的中文配音会出简繁混杂的转录（模型自身行为，暂未做后处理）。
+- 弹幕只有 B 站有；其他站点为空是正常的。
+- `context.md` 是给模型读的，长视频（>1 小时）建议配合分段或摘要流程使用，别整份塞进上下文。
+
+<div align="center">
+
+---
+
+<i>做这个的原因很简单：不想再让人替 AI 看视频。</i> ✨
+
+</div>

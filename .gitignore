@@ -1,0 +1,17 @@
+# outputs
+out/
+.tmp/
+*.raw
+*.m4a
+*.mp4
+*.wav
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# os
+.DS_Store
+Thumbs.db
