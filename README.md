@@ -100,7 +100,7 @@ out/<id>/
 | --- | --- | --- |
 | `Could not create temporary directory` | 沙箱/受限环境拒绝写系统临时目录 | 启动时把 `TMPDIR`/`TEMP`/`TMP` 重定向到输出目录下的 `.tmp/` |
 | `TypeError: open() got an unexpected keyword argument 'metadata_errors'` | 新版 faster-whisper 的 `av.open(...)` 与旧版 PyAV 不兼容 | **完全绕开 PyAV**：ffmpeg 解成 raw PCM，用 numpy 读进来直接喂 `transcribe(samples)` |
-| `Library cublas64_12.dll is not found` | 无 CUDA 环境却选了 GPU | 默认 `device="cpu", compute_type="int8"` |
+| `Library cublas64_12.dll is not found` | 缺 CUDA 运行库（`nvidia-cublas-cu12` / `nvidia-cudnn-cu12`），或本机没有 NVIDIA GPU | 默认 `--device auto`：先试 CUDA `float16`，异常自动回落 CPU `int8`（实测同一段 60 秒音频：GPU 6.8s / CPU 36.9s）；要强制 GPU 用 `--device cuda`，失败直接报错不静默降级 |
 | 模型加载时 `ConnectTimeout` | 没网还要从 HuggingFace 下载 | 自动在本地 HF 缓存里找 `models--Systran--faster-whisper-<size>` snapshot |
 | 弹幕抓回来是解析不开的压缩体 | 直接 curl `comment.bilibili.com` 拿到的是 gzip 包装 | 走 yt-dlp 的 `--write-subs --sub-langs danmaku --sub-format xml` |
 | 写出来的中文文件读不了 | Windows 下手动 `open()` 默认 GBK | 所有输出显式 `encoding="utf-8"` |
