@@ -48,9 +48,14 @@
 ## 快速开始
 
 ```bash
-# 依赖
+# 核心依赖（不装跑不起来）
 pip install faster-whisper numpy
 # 还要有 ffmpeg、yt-dlp 在 PATH 里
+
+# 可选依赖（不装也能跑，功能降级，代码里会自动跳过）
+pip install rapidocr-onnxruntime opencc-python-reimplemented
+#   rapidocr  → 画面文字 OCR，不装则 context.md 里没有「画面文字」一节
+#   opencc    → 简繁统一，不装则转录保留原样（PyPI 包名 opencc-python-reimplemented）
 
 # 跑
 python videolens.py "https://www.bilibili.com/video/BVxxxxxxxxx/"
@@ -66,11 +71,12 @@ python videolens.py "URL" --no-video
 
 ```
 out/<id>/
-├── context.md        ← 模型读这个（元信息 + 口播 + 弹幕 + 画面说明）
-├── transcript.json   ← 结构化分段，方便二次处理
+├── context.md        ← 模型读这个（元信息 + 口播 + 画面文字 + 弹幕 + 画面说明）
+├── transcript.json   ← 结构化分段（含 confidence / low_confidence），方便二次处理
 ├── transcript.md     ← 带时间轴的人读版
 ├── danmaku.txt       ← 弹幕，按时间排序
-├── grid.png          ← 整条片子的抽帧总览图
+├── frames.md         ← 抽帧格子与时间戳索引
+├── grid.png          ← 整条片子的抽帧总览图（每格左下角带 mm:ss 时间戳）
 └── meta.json         ← yt-dlp 原始元数据
 ```
 
@@ -82,9 +88,10 @@ out/<id>/
 | `--lang` | `zh` | 转录语言，`auto` 自动识别 |
 | `--model` | `medium` | faster-whisper 模型名（`tiny`/`base`/`small`/`medium`/`large-v3`） |
 | `--model-dir` | 自动查找 | 指向本地已下载的 snapshot，避免联网下载 |
-| `--frames` | `24` | 总览图里放几帧，`0` 表示不抽帧 |
+| `--frames` | `30` | 总览图里放几帧，`0` 表示不抽帧 |
 | `--no-video` | 关 | 不下载视频（只要音频和转录） |
 | `--no-danmaku` | 关 | 不抓弹幕 |
+| `--no-ocr` | 关 | 跳过抽帧画面的文字 OCR |
 
 ## 踩过的坑（都已内置规避）
 
@@ -96,12 +103,14 @@ out/<id>/
 | 模型加载时 `ConnectTimeout` | 没网还要从 HuggingFace 下载 | 自动在本地 HF 缓存里找 `models--Systran--faster-whisper-<size>` snapshot |
 | 弹幕抓回来是解析不开的压缩体 | 直接 curl `comment.bilibili.com` 拿到的是 gzip 包装 | 走 yt-dlp 的 `--write-subs --sub-langs danmaku --sub-format xml` |
 | 写出来的中文文件读不了 | Windows 下手动 `open()` 默认 GBK | 所有输出显式 `encoding="utf-8"` |
+| `ffmpeg drawtext` 报 `No option name near` | Windows 字体路径 `C:/` 和时间格式里的冒号未转义，以及 `%{pts\:hms}` 过长 | 字体路径写成 `C\:/...`，文本冒号写成 `\\:`，并用 `%{eif\:trunc(t/60)\:d\:2}\:%{eif\:mod(trunc(t)\,60)\:d\:2}` 格式化为 `mm:ss` |
 
 ## 已知限制
 
-- 转录质量取决于音源；BGM 大声、多人抢话的片段会掉字。
-- 日语腔的中文配音会出简繁混杂的转录（模型自身行为，暂未做后处理）。
+- 转录质量取决于音源；BGM 大声、多人抢话的片段会掉字（已通过词级置信度标 `⚠️` 提示）。
+- ~~日语腔的中文配音会出简繁混杂的转录~~（已解决：接入 `opencc` 做 `t2s` 简繁统一）。
 - 弹幕只有 B 站有；其他站点为空是正常的。
+- OCR 认不出的花字就没了；颜文字、纯装饰符号会被当噪音过滤掉（按符号占比判，`GPT`、`[Intro]` 这类正常短词不受影响）。
 - `context.md` 是给模型读的，长视频（>1 小时）建议配合分段或摘要流程使用，别整份塞进上下文。
 
 <div align="center">

@@ -1,2 +1,12 @@
+# ── 核心依赖（不装跑不起来） ──────────────────────────────
 faster-whisper>=1.0
 numpy
+
+# ── 可选依赖（不装也能跑，功能降级，代码里会自动跳过） ──────
+# 画面文字 OCR：抽帧后识别画面上的花字/字幕条。
+#   不装则 context.md 里没有「画面文字」一节，其余照常。
+rapidocr-onnxruntime>=1.4.4
+# 简繁统一（t2s）：日语腔中文配音容易出简繁混杂，装上后自动转换。
+#   不装则转录保留原样。
+#   注意：PyPI 上这个包叫 opencc-python-reimplemented，import 名是 opencc。
+opencc-python-reimplemented>=0.1.7
