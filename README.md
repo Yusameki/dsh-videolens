@@ -55,7 +55,7 @@ pip install faster-whisper numpy
 # 可选依赖（不装也能跑，功能降级，代码里会自动跳过）
 pip install rapidocr-onnxruntime opencc-python-reimplemented
 #   rapidocr  → 画面文字 OCR，不装则 context.md 里没有「画面文字」一节
-#   opencc    → 简繁统一，不装则转录保留原样（PyPI 包名 opencc-python-reimplemented）
+#   opencc    → 中文转录简繁统一（仅 zh 语种启用，不影响日/英等外语），不装则保留原样（PyPI 包名 opencc-python-reimplemented）
 
 # 跑
 python videolens.py "https://www.bilibili.com/video/BVxxxxxxxxx/"
@@ -85,10 +85,11 @@ out/<id>/
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `-o, --out` | `./out/<id>` | 输出目录 |
-| `--lang` | `zh` | 转录语言，`auto` 自动识别 |
+| `--lang` | `auto` | 转录语言（默认自动检测；可手动指定 `zh`/`en`/`ja` 等） |
 | `--model` | `medium` | faster-whisper 模型名（`tiny`/`base`/`small`/`medium`/`large-v3`） |
 | `--model-dir` | 自动查找 | 指向本地已下载的 snapshot，避免联网下载 |
-| `--frames` | `30` | 总览图里放几帧，`0` 表示不抽帧 |
+| `--frames` | `30` | 总览图目标帧数，`0` 表示不抽帧 |
+| `--max-gap` | `15` | 抽帧最大时间间隔（秒）；长视频自动增加帧数，>120 格拆为多张 `grid_N.png`（`0` 表示不限） |
 | `--no-video` | 关 | 不下载视频（只要音频和转录） |
 | `--no-danmaku` | 关 | 不抓弹幕 |
 | `--no-ocr` | 关 | 跳过抽帧画面的文字 OCR |
@@ -108,7 +109,7 @@ out/<id>/
 ## 已知限制
 
 - 转录质量取决于音源；BGM 大声、多人抢话的片段会掉字（已通过词级置信度标 `⚠️` 提示）。
-- ~~日语腔的中文配音会出简繁混杂的转录~~（已解决：接入 `opencc` 做 `t2s` 简繁统一）。
+- ~~日语腔的中文配音会出简繁混杂的转录~~（已解决：仅在检测到 `zh` 语种时接入 `opencc` 做 `t2s` 简繁统一，不误伤日/英等其他语种）。
 - 弹幕只有 B 站有；其他站点为空是正常的。
 - OCR 认不出的花字就没了；颜文字、纯装饰符号会被当噪音过滤掉（按符号占比判，`GPT`、`[Intro]` 这类正常短词不受影响）。
 - `context.md` 是给模型读的，长视频（>1 小时）建议配合分段或摘要流程使用，别整份塞进上下文。
