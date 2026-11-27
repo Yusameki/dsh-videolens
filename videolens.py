@@ -673,28 +673,276 @@ def _is_ocr_noise(text: str) -> bool:
     return len(_PUNCT_RE.findall(text)) / max(len(text), 1) >= 0.4
 
 
-def ocr_frames(frame_info: dict | None) -> list[dict]:
-    """对抽帧得到的每一格跑 OCR，提取画面花字与字幕条。"""
-    if not frame_info or not frame_info.get("frame_files"):
+def _box_rect(box) -> tuple[float, float, float, float] | None:
+    """把 RapidOCR 的四点框 [ [x,y], [x,y], [x,y], [x,y] ] 压成 (x, y, w, h)。"""
+    try:
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not xs or not ys:
+        return None
+    return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
+
+
+def _detect_watermarks(rows: list[dict], *, total_frames: int) -> set[str]:
+    """找出画面里「像水印」的文字块，返回要丢弃的 row id 集合。
+
+    判据是「行为」而不是「文字」，换个 UP 主不用改代码。先按**位置**聚类
+    （同一块地方反复出现的文字），再逐簇判断：
+
+      1. 位置固定   —— 簇内中心点漂移 < 画面宽高的 3%
+      2. 长时间存在 —— 出现在 >= 30% 的帧里
+      3. 贴边       —— 落在顶部 / 底部 / 左右两侧的窄带，或四角
+      4. 内容是同一串字 —— 簇内文本互相高度相似（平均 >= 0.6）
+
+    第 4 条是分水岭，也是 Rion 指出的关键补丁：底边硬字幕同样「位置固定、
+    长期存在、贴边」，光靠前三条会把正文误杀。区别在于**字幕在换句**（簇内
+    文本互不相似），**水印只是 OCR 在抖**（同一串字认成几十种写法，相似度高）。
+
+    注意不能按文本聚组 —— 水印恰恰因为抖动，每种写法只出现在少数帧里，
+    按文本分组会漏掉它。
+    """
+    if not rows or total_frames <= 0:
+        return set()
+
+    fw = rows[0].get("frame_w") or 1
+    fh = rows[0].get("frame_h") or 1
+    band_x = fw * 0.18   # 左右窄带宽度
+    band_y = fh * 0.14   # 上下窄带高度
+    row_tol = fh * 0.05  # 同一行的 y 容差
+
+    # 按「同一行 + x 区间重叠」聚类。
+    # 不能用中心点距离：OCR 框的 x 起点随字数抖动（「对着骷髅弹吉他」比
+    # 「对着骷弹吉他」宽），中心点差上百像素，会把同一块水印拆成几簇，
+    # 每簇帧数都够不到门槛。区间重叠才稳。
+    #
+    # 但光看「有交集」会把顶部偶尔飘过的横幅大字并进来（Rion 指出的边界），
+    # 所以加两条约束：IoU >= 0.35，且两框宽度差不超过 2.5 倍。
+    clusters: list[dict] = []
+    for r in sorted(rows, key=lambda x: (x["y"] + x["h"] / 2, x["x"])):
+        cy = r["y"] + r["h"] / 2
+        for c in clusters:
+            if abs(cy - c["cy"]) > row_tol:
+                continue
+            lo, hi = r["x"], r["x"] + r["w"]
+            clo, chi = c["x"], c["x"] + c["w"]
+            inter = min(hi, chi) - max(lo, clo)
+            if inter <= 0:
+                continue
+            union = max(hi, chi) - min(lo, clo)
+            if union <= 0 or inter / union < 0.35:
+                continue
+            # 宽度差太多 → 不是一个东西（大字横幅 vs 小水印）
+            if max(r["w"], c["w"]) > min(r["w"], c["w"]) * 2.5:
+                continue
+            c["items"].append(r)
+            n = len(c["items"])
+            c["cy"] += (cy - c["cy"]) / n
+            c["x"] = min(c["x"], r["x"])
+            c["w"] = max(c["x"] + c["w"], hi) - c["x"]
+            break
+        else:
+            clusters.append({"cy": cy, "x": r["x"], "w": r["w"], "items": [r]})
+
+    drop: set[str] = set()
+    # 门槛不再单卡帧数占比（Rion 指出：暗场多、OCR 偶尔扫不到水印的片子，
+    # 总检出帧数可能刚好卡在 30% 线下）。改成「帧数占比」或「时间跨度」任一够就进：
+    # 水印的特征是贯穿全片，不是「每一帧都在」。
+    span_total = max((r["t"] for r in rows), default=0.0)
+    min_ratio = 0.15
+    min_span = span_total * 0.50
+
+    for c in clusters:
+        items = c["items"]
+        frames_hit = len({it["t"] for it in items})
+        t_lo = min(it["t"] for it in items)
+        t_hi = max(it["t"] for it in items)
+        span = t_hi - t_lo
+        # 帧数够多 或 时间跨度够长（贯穿全片）都算「长时间存在」
+        if frames_hit < max(3, int(total_frames * min_ratio)) and span < min_span:
+            continue
+
+        cx = [it["x"] + it["w"] / 2 for it in items]
+        cy = [it["y"] + it["h"] / 2 for it in items]
+        if (max(cx) - min(cx)) > fw * 0.20 or (max(cy) - min(cy)) > fh * 0.06:
+            continue  # 位置在漂 → 游走的字幕/花字
+
+        # 3：贴边
+        x, y, w, h = items[0]["x"], items[0]["y"], items[0]["w"], items[0]["h"]
+        in_top = y < band_y
+        in_bottom = (y + h) > fh - band_y
+        in_side = x < band_x or (x + w) > fw - band_x
+        near_edge = in_top or in_bottom or in_side
+        if not near_edge:
+            continue
+
+        # 捷径（Rion 提的）：顶部 / 四角 + 位置极稳 + 贯穿全片 → 直接判水印。
+        # 这类位置本来就不该有正文，不必再看文本相似度 —— 水印在花背景上被
+        # OCR 认成几十种写法是常态，拿相似度判反而漏。
+        #
+        # 但边界要死守：**只认顶部带和四角**，底部一律不进捷径。
+        # 常规视频底边会从头到尾出字幕，加上时间跨度门槛后，底部正文很容易
+        # 被当成长跨度水印一锅端掉。
+        #
+        # ⚠️ 改这里之前先想清楚：下面的「文本一致性」检查（第 4 条）是底部
+        # 唯一的闸。若把捷径放宽到覆盖底部，底部就只剩相似度判据 —— 遇到
+        # 识别率差的花背景水印会漏、遇到换字字幕会误杀，两头都不安全。
+        drift_ok = (max(cx) - min(cx)) < fw * 0.04 and (max(cy) - min(cy)) < fh * 0.02
+        top_corner = in_top or (in_side and y < fh * 0.20 and (y + h) < fh * 0.30)
+        if drift_ok and top_corner and not in_bottom and span >= span_total * 0.60:
+            drop.update(it["id"] for it in items)
+            continue
+
+        # 4：簇内文本是不是同一串字的不同认法
+        texts = [it["text"] for it in items]
+        uniq = list(dict.fromkeys(texts))
+        if len(uniq) <= 3:
+            same_text = True          # 只有两三种写法，基本是同一串字
+        else:
+            from difflib import SequenceMatcher
+            sample = uniq[:80]
+            pairs = [(sample[i], sample[i + 1]) for i in range(len(sample) - 1)]
+            avg = sum(SequenceMatcher(None, a, b).ratio() for a, b in pairs) / max(len(pairs), 1)
+            same_text = avg >= 0.55
+        if not same_text:
+            continue  # 簇内互不相似 → 是在换句的字幕，留着
+
+        drop.update(it["id"] for it in items)
+
+    return drop
+
+
+
+def _join_in_frame(rows: list[dict]) -> list[dict]:
+    """帧内拼接：把同一帧里被 OCR 切成几块的一句歌词拼回去。
+
+    歌词常被切成「山顶的」+「白龙娘」两块，不拼的话后面跨帧合并也救不回来
+    （两块文本互不相似）。拼接规则：
+
+      - 同一帧（t 相同）
+      - y 中心差 < 字高的 0.8 倍（同一行）
+      - x 方向相邻（间隙 < 画面宽的 8%），或本来就是包含关系
+      - 左右顺序按 x 排，中间不加空格
+
+    Rion 强调的顺序：**先帧内拼接、再跨帧合并**。反过来的话，同一帧里的
+    两块会被当成两句分别合并，越并越碎。
+    """
+    if not rows:
         return []
+    fw = rows[0].get("frame_w") or 1
+
+    by_t: dict[float, list[dict]] = {}
+    for r in rows:
+        by_t.setdefault(r["t"], []).append(r)
+
+    out: list[dict] = []
+    for t in sorted(by_t):
+        items = sorted(by_t[t], key=lambda r: r["x"])
+        cur: dict | None = None
+        for r in items:
+            if cur is None:
+                cur = dict(r)
+                continue
+            # 同一行：y 中心差 < 字高的 0.8 倍
+            same_row = abs((r["y"] + r["h"] / 2) - (cur["y"] + cur["h"] / 2)) < max(cur["h"], r["h"]) * 0.8
+            gap = r["x"] - (cur["x"] + cur["w"])
+            adjacent = gap < fw * 0.08
+            if same_row and adjacent:
+                # 拼起来：文本接上，框扩到并集
+                cur["text"] = cur["text"] + r["text"]
+                right = max(cur["x"] + cur["w"], r["x"] + r["w"])
+                cur["y"] = min(cur["y"], r["y"])
+                cur["h"] = max(cur["y"] + cur["h"], r["y"] + r["h"]) - cur["y"]
+                cur["w"] = right - cur["x"]
+                cur["score"] = min(cur.get("score", 1), r.get("score", 1))
+            else:
+                out.append(cur)
+                cur = dict(r)
+        if cur is not None:
+            out.append(cur)
+    return out
+
+
+def _similar(a: str, b: str) -> bool:
+    """两段 OCR 文本是不是「同一句的不同认法」。"""
+    if a == b:
+        return True
+    if a in b or b in a:
+        return True
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, a, b).ratio() >= 0.7
+
+
+def _merge_ocr_rows(rows: list[dict], *, max_gap: float = 2.0) -> list[dict]:
+    """跨帧合并同一句歌词的不同 OCR 版本。
+
+    两条防误伤规则（Rion 提的）：
+      - 短句（<=3 字）且文本不完全相同 → 一律不合并，副歌反复叠词时最容易吞句
+      - 合并前校验坐标：中心点偏移超过画面宽高 15% 就判定不是同一句
+    """
+    if not rows:
+        return []
+    fw = rows[0].get("frame_w") or 1
+    fh = rows[0].get("frame_h") or 1
+
+    merged: list[dict] = []
+    for r in sorted(rows, key=lambda x: x["t"]):
+        hit = None
+        for m in reversed(merged[-8:]):
+            if r["t"] - m["t"] > max_gap:
+                break
+            if len(r["text"]) <= 3 and len(m["text"]) <= 3 and r["text"] != m["text"]:
+                continue
+            if not _similar(r["text"], m["text"]):
+                continue
+            dx = abs((r["x"] + r["w"] / 2) - (m["x"] + m["w"] / 2))
+            dy = abs((r["y"] + r["h"] / 2) - (m["y"] + m["h"] / 2))
+            if dx > fw * 0.15 or dy > fh * 0.15:
+                continue  # 位置跳太远，不是同一句
+            hit = m
+            break
+        if hit is None:
+            merged.append(dict(r))
+        else:
+            if len(r["text"]) > len(hit["text"]):
+                hit["text"] = r["text"]
+            hit["last_t"] = r["t"]
+    return merged
+
+
+def _ocr_collect(frame_info: dict) -> list[dict]:
+    """全量收集：每帧每块文字都记下来，**不做任何去重**。
+
+    水印判据必须在全量上跑。水印连续出现在几百帧里，如果先去重，它只会被
+    记一次，帧数永远够不到门槛，判据就失效了。
+    """
     try:
         from rapidocr_onnxruntime import RapidOCR
     except ImportError:
         log("rapidocr_onnxruntime not installed; skipping on-screen OCR")
         return []
 
-    log(f"running OCR on {len(frame_info['frame_files'])} frames ...")
-    ocr = RapidOCR()
-    rows: list[dict] = []
-    prev_texts: set[str] = set()
+    frame_files = frame_info["frame_files"]
+    log(f"running OCR on {len(frame_files)} frames ...")
 
-    for frame_path, (_, t_sec, ts_str) in zip(frame_info["frame_files"], frame_info["timestamps"]):
+    # 先拿一帧的尺寸，用来算相对坐标（水印判据按比例走，跟分辨率解耦）
+    fw = fh = 0
+    try:
+        from PIL import Image
+        with Image.open(frame_files[0]) as im:
+            fw, fh = im.size
+    except Exception:
+        pass
+
+    ocr = RapidOCR()
+    all_rows: list[dict] = []
+    seq = 0
+
+    for frame_path, (_, t_sec, ts_str) in zip(frame_files, frame_info["timestamps"]):
         result, _ = ocr(str(frame_path))
         if not result:
-            prev_texts = set()
             continue
-        curr_set: set[str] = set()
-        seen_in_frame: set[str] = set()
         for item in result:
             text = str(item[1]).strip()
             score = float(item[2])
@@ -706,14 +954,80 @@ def ocr_frames(frame_info: dict | None) -> list[dict]:
             # 丢掉颜文字/装饰符号（如 `/(v0v)1`、`(i·m.`）
             if _is_ocr_noise(text):
                 continue
-            curr_set.add(text)
-            if text not in prev_texts and text not in seen_in_frame:
-                seen_in_frame.add(text)
-                rows.append({"t": round(t_sec, 1), "ts": ts_str, "text": text})
-        prev_texts = curr_set
+            rect = _box_rect(item[0]) or (0.0, 0.0, 0.0, 0.0)
+            x, y, w, h = rect
+            seq += 1
+            all_rows.append({
+                "id": f"r{seq:05d}",
+                "t": round(t_sec, 1),
+                "ts": ts_str,
+                "text": text,
+                "x": round(x, 1),
+                "y": round(y, 1),
+                "w": round(w, 1),
+                "h": round(h, 1),
+                "score": round(score, 3),
+                "frame_w": fw,
+                "frame_h": fh,
+            })
+    return all_rows
 
-    log(f"OCR extracted {len(rows)} on-screen text lines")
-    return rows
+
+def _ocr_postprocess(all_rows: list[dict], *, total_frames: int) -> list[dict]:
+    """判水印 → 帧内拼接 → 去重 → 跨帧合并。
+
+    顺序不能换，每一步都在为下一步准备正确的输入：
+      - 判水印必须在全量上（理由见 `_ocr_collect`）
+      - 拼接必须在去重之前：同一句被切成两块时，先去重会把上一帧已有的那半
+        滤掉，只剩另一半，就拼不起来了
+      - 去重之后才能跨帧合并（合并关心的是「文本变了」，不是「又出现一次」）
+    """
+    if not all_rows:
+        return []
+    total = len(all_rows)
+    fw = all_rows[0].get("frame_w") or 1
+
+    rows = all_rows
+    if fw and all_rows[0].get("frame_h"):
+        drop = _detect_watermarks(all_rows, total_frames=total_frames)
+        if drop:
+            rows = [r for r in all_rows if r["id"] not in drop]
+            log(f"watermark filter dropped {len(drop)}/{total} rows (position-locked, edge, same text)")
+
+    joined = _join_in_frame(rows)
+
+    by_t: dict[float, list[dict]] = {}
+    for r in joined:
+        by_t.setdefault(r["t"], []).append(r)
+    prev_texts = set()
+    deduped: list[dict] = []
+    for t in sorted(by_t):
+        curr = {r["text"] for r in by_t[t]}
+        for r in by_t[t]:
+            if r["text"] not in prev_texts:
+                deduped.append(r)
+        prev_texts = curr
+
+    merged = _merge_ocr_rows(deduped)
+    log(f"OCR: {total} blocks -> {len(joined)} joined -> {len(deduped)} changed -> {len(merged)} merged")
+    return merged
+
+
+def ocr_frames(frame_info: dict | None) -> list[dict]:
+    """对抽帧得到的每一格跑 OCR，提取画面花字与字幕条。
+
+    结果带坐标（x/y/w/h + frame_w/frame_h），这样才能按「行为」而不是按
+    「文字内容」判水印 —— 换个 UP 主不用改代码。
+    """
+    if not frame_info or not frame_info.get("frame_files"):
+        return []
+    all_rows = _ocr_collect(frame_info)
+    if not all_rows:
+        return []
+    return _ocr_postprocess(all_rows, total_frames=len(frame_info["frame_files"]))
+
+
+
 
 
 # ---------------------------------------------------------------- digest
