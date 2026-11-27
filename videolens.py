@@ -164,6 +164,38 @@ def fetch(url: str, workdir: Path, *, want_video: bool, want_danmaku: bool) -> d
     return {"info": info, "audio": audio, "video": video, "danmaku": danmaku}
 
 
+def load_local_video(video_path: Path, *, want_video: bool) -> dict:
+    """Build a fetch-compatible bundle from a local video file without invoking yt-dlp."""
+    resolved = video_path.resolve()
+    duration = 0.0
+    if which("ffprobe"):
+        try:
+            duration = float(run([
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1", str(resolved),
+            ]).stdout.strip())
+        except Exception:
+            duration = 0.0
+    info = {
+        "title": resolved.stem,
+        "uploader": "",
+        "duration": duration,
+        "upload_date": "",
+        "view_count": None,
+        "like_count": None,
+        "description": "",
+        "webpage_url": str(resolved),
+        "id": resolved.stem,
+        "extractor": "local",
+    }
+    return {
+        "info": info,
+        "audio": resolved,
+        "video": resolved if want_video else None,
+        "danmaku": None,
+    }
+
+
 # ---------------------------------------------------------------- audio
 
 def to_raw(audio: Path, workdir: Path) -> Path:
@@ -564,7 +596,105 @@ def _calc_frame_step(duration: float, count: int, max_gap: float) -> float:
     return step
 
 
-def frames(video: Path | None, workdir: Path, *, count: int, max_gap: float = 15.0) -> dict | None:
+def _load_pil_font(font_size: int):
+    """Load a bold sans-serif font for contact sheet timestamps, falling back to default."""
+    from PIL import ImageFont
+
+    candidates = [
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ]
+    for path in candidates:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, font_size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _build_sheets_pil(
+    frame_files: list[Path],
+    timestamps: list[tuple[int, float, str]],
+    outdir: Path,
+    *,
+    layout: dict,
+    single_name: str | None = "grid.png",
+    multi_prefix: str = "grid",
+) -> list[Path]:
+    """Assemble contact sheets with PIL and burn real mm:ss timestamps on each tile."""
+    from PIL import Image, ImageDraw
+
+    if not frame_files:
+        return []
+
+    with Image.open(frame_files[0]) as sample:
+        orig_w, orig_h = sample.size
+
+    tile_w = layout["tile_w"]
+    tile_h = max(1, round(orig_h * tile_w / max(orig_w, 1)))
+    cols = layout["cols"]
+    per_sheet = layout["per_sheet"]
+    font_size = layout["font_size"]
+    n_sheets = max(1, math.ceil(len(frame_files) / per_sheet))
+    font = _load_pil_font(font_size)
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+
+    grids: list[Path] = []
+    for s_idx in range(n_sheets):
+        start = s_idx * per_sheet
+        end = start + per_sheet
+        chunk_files = frame_files[start:end]
+        chunk_ts = timestamps[start:end]
+        sheet_rows = max(1, math.ceil(len(chunk_files) / cols))
+        canvas = Image.new("RGB", (cols * tile_w, sheet_rows * tile_h), (0, 0, 0))
+
+        for local_i, (fp, (_, _, ts_str)) in enumerate(zip(chunk_files, chunk_ts)):
+            with Image.open(fp) as im:
+                tile = im.convert("RGBA").resize((tile_w, tile_h), resample)
+
+            overlay = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(overlay)
+            bbox = draw.textbbox((0, 0), ts_str, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            pad = 4
+            tx = 6
+            ty = max(pad, tile_h - th - 6)
+            box = (
+                max(0, tx - pad),
+                max(0, ty - pad),
+                min(tile_w, tx + tw + pad),
+                min(tile_h, ty + th + pad),
+            )
+            draw.rectangle(box, fill=(0, 0, 0, 166))
+            draw.text((tx - bbox[0], ty - bbox[1]), ts_str, font=font, fill=(255, 255, 255, 255))
+
+            tile_rgb = Image.alpha_composite(tile, overlay).convert("RGB")
+            gx = (local_i % cols) * tile_w
+            gy = (local_i // cols) * tile_h
+            canvas.paste(tile_rgb, (gx, gy))
+
+        if n_sheets == 1 and single_name:
+            out_path = outdir / single_name
+        else:
+            out_path = outdir / f"{multi_prefix}_{s_idx + 1}.png"
+        canvas.save(out_path, format="PNG")
+        grids.append(out_path)
+
+    return grids
+
+
+def frames(
+    video: Path | None,
+    workdir: Path,
+    *,
+    count: int,
+    max_gap: float = 15.0,
+    sheet_engine: str = "pil",
+) -> dict | None:
     if not video or not which("ffmpeg") or count <= 0:
         return None
     try:
@@ -601,41 +731,60 @@ def frames(video: Path | None, workdir: Path, *, count: int, max_gap: float = 15
     cols, rows = layout["cols"], layout["rows"]
     tile_w, font_size = layout["tile_w"], layout["font_size"]
     sheets = layout["sheets"]
+    timestamps = [(i + 1, i * step, _fmt_mmss(i * step)) for i in range(len(frame_files))]
 
     # 在每格左下角烧上 mm:ss 时间戳并拼成 contact sheet（超过 120 格自动拆成 grid_1.png / grid_2.png）
-    font_opt = "fontfile='C\\:/Windows/Fonts/arialbd.ttf':" if Path("C:/Windows/Fonts/arialbd.ttf").exists() else ""
-    drawtext = (
-        f"drawtext={font_opt}"
-        "text='%{eif\\:trunc(t/60)\\:d\\:2}\\:%{eif\\:mod(trunc(t)\\,60)\\:d\\:2}':"
-        f"fontcolor=white:fontsize={font_size}:box=1:boxcolor=black@0.65:boxborderw=4:x=6:y=h-th-6"
-    )
-    vf = f"fps={fps},scale={tile_w}:-1,{drawtext},tile={cols}x{rows}"
-    try:
-        if sheets == 1:
-            out = workdir / "grid.png"
-            run([
-                "ffmpeg", "-y", "-v", "error", "-i", str(video),
-                "-vf", vf, "-frames:v", "1", str(out),
-            ])
-            grids = [out] if out.exists() else []
-        else:
-            out_pattern = workdir / "grid_%d.png"
-            run([
-                "ffmpeg", "-y", "-v", "error", "-i", str(video),
-                "-vf", vf, str(out_pattern),
-            ])
-            grids = sorted(
-                workdir.glob("grid_*.png"),
-                key=lambda p: int(p.stem.split("_")[1]) if p.stem.split("_")[1].isdigit() else 0,
+    grids: list[Path] = []
+    use_ffmpeg = sheet_engine == "ffmpeg"
+    if not use_ffmpeg:
+        try:
+            grids = _build_sheets_pil(
+                frame_files,
+                timestamps,
+                workdir,
+                layout=layout,
+                single_name="grid.png",
+                multi_prefix="grid",
             )
-    except Exception as exc:
-        log(f"frame sheet failed: {exc}")
-        return None
+        except ImportError:
+            log("Pillow not installed; falling back to ffmpeg contact sheet")
+            use_ffmpeg = True
+        except Exception as exc:
+            log(f"PIL frame sheet failed: {exc}")
+            return None
+
+    if use_ffmpeg:
+        font_opt = "fontfile='C\\:/Windows/Fonts/arialbd.ttf':" if Path("C:/Windows/Fonts/arialbd.ttf").exists() else ""
+        drawtext = (
+            f"drawtext={font_opt}"
+            "text='%{eif\\:trunc(t/60)\\:d\\:2}\\:%{eif\\:mod(trunc(t)\\,60)\\:d\\:2}':"
+            f"fontcolor=white:fontsize={font_size}:box=1:boxcolor=black@0.65:boxborderw=4:x=6:y=h-th-6"
+        )
+        vf = f"fps={fps},scale={tile_w}:-1,{drawtext},tile={cols}x{rows}"
+        try:
+            if sheets == 1:
+                out = workdir / "grid.png"
+                run([
+                    "ffmpeg", "-y", "-v", "error", "-i", str(video),
+                    "-vf", vf, "-frames:v", "1", str(out),
+                ])
+                grids = [out] if out.exists() else []
+            else:
+                out_pattern = workdir / "grid_%d.png"
+                run([
+                    "ffmpeg", "-y", "-v", "error", "-i", str(video),
+                    "-vf", vf, str(out_pattern),
+                ])
+                grids = sorted(
+                    workdir.glob("grid_*.png"),
+                    key=lambda p: int(p.stem.split("_")[1]) if p.stem.split("_")[1].isdigit() else 0,
+                )
+        except Exception as exc:
+            log(f"frame sheet failed: {exc}")
+            return None
 
     if not grids:
         return None
-
-    timestamps = [(i + 1, i * step, _fmt_mmss(i * step)) for i in range(len(frame_files))]
     per_sheet = layout["per_sheet"]
     index_lines = ["## 帧索引 / frame index", ""]
     for idx, _, ts in timestamps:
@@ -1027,7 +1176,196 @@ def ocr_frames(frame_info: dict | None) -> list[dict]:
     return _ocr_postprocess(all_rows, total_frames=len(frame_info["frame_files"]))
 
 
+# ---------------------------------------------------------------- lyrics
 
+def _filter_frames_by_diff(
+    frame_files: list[Path],
+    timestamps: list[tuple[int, float, str]],
+    *,
+    threshold: float,
+) -> tuple[list[Path], list[tuple[int, float, str]]]:
+    """Filter frames via 64x36 grayscale mean absolute diff against the last kept frame."""
+    if not frame_files:
+        return [], []
+    if threshold <= 0:
+        log(f"lyrics diff filter disabled (threshold={threshold}): OCR {len(frame_files)}/{len(frame_files)} frames")
+        return list(frame_files), list(timestamps)
+
+    from PIL import Image, ImageChops, ImageStat
+
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    kept_files: list[Path] = []
+    kept_ts: list[tuple[int, float, str]] = []
+    ref_thumb = None
+
+    for fp, ts_item in zip(frame_files, timestamps):
+        with Image.open(fp) as im:
+            thumb = im.convert("L").resize((64, 36), resample)
+        if ref_thumb is None:
+            keep = True
+        else:
+            diff = ImageStat.Stat(ImageChops.difference(thumb, ref_thumb)).mean[0] / 255.0
+            keep = diff >= threshold
+        if keep:
+            kept_files.append(fp)
+            kept_ts.append(ts_item)
+            ref_thumb = thumb
+
+    skipped = len(frame_files) - len(kept_files)
+    log(f"lyrics diff filter (threshold={threshold}): OCR {len(kept_files)}/{len(frame_files)} frames (skipped {skipped})")
+    return kept_files, kept_ts
+
+
+def _extract_lyrics_frames(video: Path | None, workdir: Path, *, fps: float = 2.0) -> dict | None:
+    """Extract dense frames at fixed fps (default 2fps) for lyrics OCR."""
+    if not video or not which("ffmpeg"):
+        return None
+    tmp_root = workdir / ".tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    frame_dir = Path(tempfile.mkdtemp(prefix="frames_lyrics_", dir=str(tmp_root)))
+    try:
+        run([
+            "ffmpeg", "-y", "-v", "error", "-i", str(video),
+            "-vf", f"fps={fps}",
+            str(frame_dir / "frame_%05d.png"),
+        ])
+    except Exception as exc:
+        log(f"lyrics frame extraction failed: {exc}")
+        return None
+
+    frame_files = sorted(frame_dir.glob("frame_*.png"))
+    if not frame_files:
+        return None
+
+    timestamps = [(i + 1, i / fps, _fmt_mmss(i / fps)) for i in range(len(frame_files))]
+    return {
+        "frame_files": frame_files,
+        "timestamps": timestamps,
+        "fps": fps,
+        "step": 1.0 / fps,
+    }
+
+
+def _build_lyrics_outputs(
+    lyrics_rows: list[dict],
+    frame_files: list[Path],
+    timestamps: list[tuple[int, float, str]],
+    outdir: Path,
+    *,
+    total_frames: int,
+    ocr_frames_count: int,
+) -> dict:
+    """Write lyrics.txt, deduplicated keyframe PIL sheets (lyrics_sheet_N.png), and lyrics_index.md."""
+    ordered_rows = sorted(lyrics_rows, key=lambda r: r["t"])
+    lyrics_txt = outdir / "lyrics.txt"
+    with io.open(lyrics_txt, "w", encoding="utf-8") as fh:
+        for row in ordered_rows:
+            fh.write(f"[{row['ts']}] {row['text']}\n")
+
+    t_to_frame: dict[float, tuple[Path, float, str]] = {}
+    for fp, (_, t_sec, ts_str) in zip(frame_files, timestamps):
+        key_t = round(float(t_sec), 1)
+        if key_t not in t_to_frame:
+            t_to_frame[key_t] = (fp, float(t_sec), ts_str)
+
+    key_t_list: list[float] = []
+    seen_t: set[float] = set()
+    for row in ordered_rows:
+        rt = round(float(row["t"]), 1)
+        if rt not in seen_t and rt in t_to_frame:
+            seen_t.add(rt)
+            key_t_list.append(rt)
+
+    key_files = [t_to_frame[rt][0] for rt in key_t_list]
+    key_timestamps = [(idx + 1, t_to_frame[rt][1], t_to_frame[rt][2]) for idx, rt in enumerate(key_t_list)]
+
+    sheets: list[Path] = []
+    t_to_cell: dict[float, tuple[int, str, int]] = {}
+    if key_files:
+        layout = _plan_grid_layout(len(key_files))
+        sheets = _build_sheets_pil(
+            key_files,
+            key_timestamps,
+            outdir,
+            layout=layout,
+            single_name=None,
+            multi_prefix="lyrics_sheet",
+        )
+        per_sheet = layout["per_sheet"]
+        for idx, rt in enumerate(key_t_list, start=1):
+            s_idx = (idx - 1) // per_sheet
+            local_idx = (idx - 1) % per_sheet + 1
+            sheet_name = sheets[min(s_idx, len(sheets) - 1)].name
+            t_to_cell[rt] = (idx, sheet_name, local_idx)
+    else:
+        layout = _plan_grid_layout(1)
+
+    lyrics_index = outdir / "lyrics_index.md"
+    sheet_desc = ", ".join(f"`{s.name}`" for s in sheets) if sheets else "无"
+    index_lines = [
+        "# 歌词索引 / lyrics index",
+        "",
+        f"- 歌词条目：{len(ordered_rows)} 行（`{lyrics_txt.name}`）",
+        f"- 去重关键帧：{len(key_files)} 格（OCR {ocr_frames_count}/{total_frames} 帧）",
+        f"- 拼图文件：{sheet_desc}",
+        "",
+        "| # | 时间 | 拼图 | 格号 | 歌词 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for i, row in enumerate(ordered_rows, start=1):
+        rt = round(float(row["t"]), 1)
+        cell = t_to_cell.get(rt)
+        sheet_cell = f"`{cell[1]}`" if cell else "-"
+        local_cell = f"第 {cell[2]} 格" if cell else "-"
+        safe_text = str(row["text"]).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+        index_lines.append(f"| {i} | [{row['ts']}] | {sheet_cell} | {local_cell} | {safe_text} |")
+    lyrics_index.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
+
+    return {
+        "lyrics_txt": lyrics_txt,
+        "lyrics_index": lyrics_index,
+        "sheets": sheets,
+        "rows": ordered_rows,
+        "key_frame_count": len(key_files),
+        "total_frames": total_frames,
+        "ocr_frames": ocr_frames_count,
+        "layout": layout,
+    }
+
+
+def lyrics_pipeline(
+    video: Path | None,
+    workdir: Path,
+    *,
+    diff_threshold: float = 0.03,
+    fps: float = 2.0,
+    no_ocr: bool = False,
+) -> dict | None:
+    """Run dense 2fps extraction, frame-diff filtering, OCR, and lyrics sheet generation."""
+    raw_frames = _extract_lyrics_frames(video, workdir, fps=fps)
+    if not raw_frames:
+        return None
+    total_frames = len(raw_frames["frame_files"])
+    kept_files, kept_ts = _filter_frames_by_diff(
+        raw_frames["frame_files"],
+        raw_frames["timestamps"],
+        threshold=diff_threshold,
+    )
+    if no_ocr:
+        lyrics_rows: list[dict] = []
+        ocr_count = 0
+    else:
+        ocr_count = len(kept_files)
+        lyrics_rows = ocr_frames({"frame_files": kept_files, "timestamps": kept_ts})
+
+    return _build_lyrics_outputs(
+        lyrics_rows,
+        kept_files,
+        kept_ts,
+        workdir,
+        total_frames=total_frames,
+        ocr_frames_count=ocr_count,
+    )
 
 
 # ---------------------------------------------------------------- digest
@@ -1039,6 +1377,8 @@ def build_context(
     frame_info: dict | None,
     ocr_rows: list[dict],
     outdir: Path,
+    *,
+    lyrics_info: dict | None = None,
 ) -> Path:
     """Write the pack a model reads: what it is, what is said, what the room thinks."""
     header_lines: list[str] = []
@@ -1086,6 +1426,22 @@ def build_context(
             ocr_lines.append(f"- [{row['ts']}] {row['text']}")
         ocr_lines.append("")
 
+    lyrics_lines: list[str] = []
+    if lyrics_info is not None:
+        sheets = lyrics_info.get("sheets") or []
+        sheet_names = ", ".join(f"`{s.name}`" for s in sheets) if sheets else "无"
+        lyrics_lines.append("## 歌词 / lyrics\n")
+        lyrics_lines.append(
+            f"- 逐句歌词：`{lyrics_info['lyrics_txt'].name}`（共 {len(lyrics_info.get('rows') or [])} 行）"
+        )
+        lyrics_lines.append(
+            f"- 拼图索引：`{lyrics_info['lyrics_index'].name}`"
+            f"（去重关键帧 {lyrics_info.get('key_frame_count', 0)} 格，"
+            f"OCR {lyrics_info.get('ocr_frames', 0)}/{lyrics_info.get('total_frames', 0)} 帧）"
+        )
+        lyrics_lines.append(f"- 歌词拼图：{sheet_names}")
+        lyrics_lines.append("")
+
     frame_lines: list[str] = []
     if frame_info:
         grids = frame_info.get("grids") or [frame_info["grid"]]
@@ -1118,7 +1474,9 @@ def build_context(
     dm_lines: list[str] = []
     if dm:
         # 计算非弹幕正文总行数，按 D <= other // 3 兜底保证弹幕（含高频弹幕）占比 <= 25%
-        other_line_count = sum(s.count("\n") + 1 for s in (header_lines + tr_lines + ocr_lines + frame_lines))
+        other_line_count = sum(
+            s.count("\n") + 1 for s in (header_lines + tr_lines + ocr_lines + lyrics_lines + frame_lines)
+        )
         max_dm_lines = (other_line_count // 3) if len(dm) >= 100 else None
         agg = aggregate_danmaku(dm, max_lines=max_dm_lines)
 
@@ -1145,7 +1503,7 @@ def build_context(
                     dm_lines.append(f"- 「{it['text']}」×{it['count']}")
                 dm_lines.append("")
 
-    lines = header_lines + tr_lines + ocr_lines + dm_lines + frame_lines
+    lines = header_lines + tr_lines + ocr_lines + lyrics_lines + dm_lines + frame_lines
     path = outdir / "context.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
@@ -1155,7 +1513,7 @@ def build_context(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="videolens", description="Give an AI eyes for a video.")
-    ap.add_argument("url", help="video URL (bilibili / youtube / anything yt-dlp supports)")
+    ap.add_argument("url", help="video URL (bilibili / youtube / anything yt-dlp supports) or local video path")
     ap.add_argument("-o", "--out", default=None, help="output directory (default: ./<video id>)")
     ap.add_argument("--lang", default="auto", help="transcription language (default: auto detect; e.g. zh/en/ja)")
     ap.add_argument("--model", default="medium", help="faster-whisper model name (tiny/base/small/medium/large-v3)")
@@ -1168,15 +1526,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-video", action="store_true", help="audio only, no frame sheet")
     ap.add_argument("--no-danmaku", action="store_true", help="skip danmaku")
     ap.add_argument("--no-ocr", action="store_true", help="skip on-screen text OCR")
+    ap.add_argument("--lyrics", action="store_true", help="lyrics mode: 2fps extraction, frame-diff OCR filter, lyrics.txt and paged PIL sheets")
+    ap.add_argument("--lyrics-diff", type=float, default=0.015,
+                    help="mean abs grayscale diff threshold (0-1) to trigger OCR in --lyrics mode. "
+                         "default 0.015 keeps near-complete recall; raise to 0.03+ for speed, "
+                         "use 0 to OCR every frame (static-background MVs)")
+    ap.add_argument("--sheet-engine", default="pil", choices=["pil", "ffmpeg"],
+                    help="contact sheet rendering engine (default: pil)")
     args = ap.parse_args(argv)
 
-    url = resolve_url(args.url)
     workdir = Path(args.out) if args.out else Path.cwd() / "out" / re.sub(r"[^0-9A-Za-z_-]+", "_", args.url)[-40:]
     workdir.mkdir(parents=True, exist_ok=True)
     prepare_env(workdir)
 
-    log(f"source: {url}")
-    bundle = fetch(url, workdir, want_video=not args.no_video and args.frames > 0, want_danmaku=not args.no_danmaku)
+    want_video = not args.no_video and (args.lyrics or args.frames > 0)
+    local_path = Path(args.url)
+    if local_path.is_file():
+        log(f"local source: {local_path.resolve()}")
+        bundle = load_local_video(local_path, want_video=want_video)
+    else:
+        url = resolve_url(args.url)
+        log(f"source: {url}")
+        bundle = fetch(url, workdir, want_video=want_video, want_danmaku=not args.no_danmaku)
     info = bundle["info"]
 
     raw = to_raw(bundle["audio"], workdir)
@@ -1192,14 +1563,38 @@ def main(argv: list[str] | None = None) -> int:
             for row in dm:
                 fh.write(f"[{row['t']:6.1f}] {row['text']}\n")
 
-    frame_info = frames(bundle["video"], workdir, count=args.frames, max_gap=args.max_gap)
-    ocr_rows = [] if args.no_ocr else ocr_frames(frame_info)
-    ctx = build_context(info, tr, dm, frame_info, ocr_rows, workdir)
+    if args.lyrics:
+        frame_info = None
+        ocr_rows: list[dict] = []
+        lyrics_info = lyrics_pipeline(
+            bundle["video"],
+            workdir,
+            diff_threshold=args.lyrics_diff,
+            no_ocr=args.no_ocr,
+        )
+    else:
+        lyrics_info = None
+        frame_info = frames(
+            bundle["video"],
+            workdir,
+            count=args.frames,
+            max_gap=args.max_gap,
+            sheet_engine=args.sheet_engine,
+        )
+        ocr_rows = [] if args.no_ocr else ocr_frames(frame_info)
+
+    ctx = build_context(info, tr, dm, frame_info, ocr_rows, workdir, lyrics_info=lyrics_info)
 
     log(f"done -> {ctx}")
     print()
     print(f"  context : {ctx}")
-    print(f"  segments: {len(tr)}   danmaku: {len(dm)}   frames: {'yes' if frame_info else 'no'}   ocr: {len(ocr_rows)}")
+    if lyrics_info is not None:
+        print(
+            f"  segments: {len(tr)}   danmaku: {len(dm)}   lyrics: {len(lyrics_info['rows'])} "
+            f"(ocr {lyrics_info['ocr_frames']}/{lyrics_info['total_frames']})"
+        )
+    else:
+        print(f"  segments: {len(tr)}   danmaku: {len(dm)}   frames: {'yes' if frame_info else 'no'}   ocr: {len(ocr_rows)}")
     return 0
 
 
