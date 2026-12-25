@@ -18,6 +18,7 @@ understand what is in the video. Everything here feeds context.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 SAMPLE_RATE = 16000
 DEFAULT_SR = 16000
@@ -89,22 +91,45 @@ def resolve_url(url: str) -> str:
     return url
 
 
-def fetch(url: str, workdir: Path, *, want_video: bool, want_danmaku: bool) -> dict:
-    if not which("yt-dlp"):
-        raise SystemExit("yt-dlp not found in PATH")
+def _default_out_name(url_or_path: str, *, is_local: bool = False) -> str:
+    """Derive a clean default output directory name from a URL or local path."""
+    if is_local:
+        stem = Path(url_or_path).stem
+        clean = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff-]+", "_", stem).strip("_")
+        return clean[:60] or "local_video"
 
-    meta_path = workdir / "meta.json"
-    # --dump-single-json prints the whole entry as JSON on stdout
-    proc = run([
-        "yt-dlp", "-q", "--no-warnings", "--no-playlist", "--dump-single-json", url,
-    ], timeout=180)
-    meta = json.loads(proc.stdout)
-    # bilibili sometimes wraps the entry in a single-item playlist
-    if meta.get("_type") == "playlist" and meta.get("entries"):
-        meta = meta["entries"][0]
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Bilibili: BV id or av id, plus optional ?p=N (N > 1)
+    parsed = urlparse(url_or_path)
+    qs = parse_qs(parsed.query)
+    p_vals = qs.get("p") or qs.get("P") or []
+    p_suffix = ""
+    if p_vals and p_vals[0].isdigit() and int(p_vals[0]) > 1:
+        p_suffix = f"_p{int(p_vals[0])}"
 
-    info = {
+    bv_match = re.search(r"\b(BV[0-9A-Za-z]{10,12})\b", url_or_path)
+    if bv_match:
+        return f"{bv_match.group(1)}{p_suffix}"
+
+    av_match = re.search(r"\bav(\d+)\b", url_or_path, flags=re.IGNORECASE)
+    if av_match:
+        return f"av{av_match.group(1)}{p_suffix}"
+
+    # YouTube: 11-char video id
+    yt_match = re.search(
+        r"(?:[?&]v=|youtu\.be/|youtube\.com/shorts/)([0-9A-Za-z_-]{11})",
+        url_or_path,
+    )
+    if yt_match:
+        return yt_match.group(1)
+
+    # Generic fallback: strip scheme & www prefix noise
+    stripped = re.sub(r"^https?://(?:www\.)?", "", url_or_path, flags=re.IGNORECASE)
+    clean = re.sub(r"[^0-9A-Za-z_-]+", "_", stripped).strip("_")
+    return clean[-40:] or "video"
+
+
+def _info_from_meta(meta: dict, fallback_url: str) -> dict:
+    return {
         "title": meta.get("title") or "",
         "uploader": meta.get("uploader") or meta.get("channel") or "",
         "duration": meta.get("duration") or 0,
@@ -112,54 +137,197 @@ def fetch(url: str, workdir: Path, *, want_video: bool, want_danmaku: bool) -> d
         "view_count": meta.get("view_count"),
         "like_count": meta.get("like_count"),
         "description": (meta.get("description") or "")[:800],
-        "webpage_url": meta.get("webpage_url") or url,
+        "webpage_url": meta.get("webpage_url") or fallback_url,
         "id": meta.get("id") or "",
         "extractor": meta.get("extractor_key") or "",
     }
 
-    audio = workdir / "audio.m4a"
-    log("downloading audio ...")
-    run([
-        "yt-dlp", "-q", "--no-warnings", "--no-playlist", "-f", "bestaudio/best",
-        "-o", str(audio), url,
-    ], timeout=1800)
-    if not audio.exists():
-        candidates = list(workdir.glob("audio.*"))
-        if not candidates:
-            raise RuntimeError("audio download produced no file")
-        audio = candidates[0]
+
+def _load_cache_meta(workdir: Path) -> dict:
+    path = workdir / "cache_meta.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_cache_meta(workdir: Path, cache_meta: dict) -> None:
+    path = workdir / "cache_meta.json"
+    path.write_text(json.dumps(cache_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _find_cached_audio(workdir: Path) -> Path | None:
+    preferred = workdir / "audio.m4a"
+    if preferred.is_file() and preferred.stat().st_size > 0:
+        return preferred
+    for cand in sorted(workdir.glob("audio.*")):
+        if cand.name == "audio.raw":
+            continue
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def _find_cached_danmaku(workdir: Path) -> Path | None:
+    hits = sorted(workdir.glob("danmaku*.xml"))
+    return hits[0] if hits else None
+
+
+def _load_frame_info_from_cache(workdir: Path, *, ocr_raw: dict | None = None) -> dict | None:
+    """Reconstruct frame_info metadata from existing grid*.png, frames.md, and/or ocr_raw.json."""
+    grids: list[Path] = []
+    single_grid = workdir / "grid.png"
+    if single_grid.is_file():
+        grids = [single_grid]
+    else:
+        grids = sorted(
+            workdir.glob("grid_*.png"),
+            key=lambda p: int(p.stem.split("_")[1]) if len(p.stem.split("_")) > 1 and p.stem.split("_")[1].isdigit() else 0,
+        )
+    if not grids:
+        return None
+
+    timestamps: list[tuple[int, float, str]] = []
+    step = 0.0
+    if ocr_raw and isinstance(ocr_raw.get("timestamps"), list):
+        for item in ocr_raw["timestamps"]:
+            if isinstance(item, list) and len(item) >= 3:
+                timestamps.append((int(item[0]), float(item[1]), str(item[2])))
+        step = float(ocr_raw.get("step") or 0.0)
+
+    if not timestamps:
+        frames_md = workdir / "frames.md"
+        if frames_md.is_file():
+            ts_re = re.compile(r"^\s*-\s*\[(\d{1,3}):(\d{2})\]\s*第\s*(\d+)\s*格")
+            for line in frames_md.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = ts_re.match(line)
+                if m:
+                    mm, ss, idx = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    timestamps.append((idx, float(mm * 60 + ss), f"{mm:02d}:{ss:02d}"))
+
+    if not timestamps:
+        return None
+
+    if step <= 0.0 and len(timestamps) >= 2:
+        step = round(timestamps[1][1] - timestamps[0][1], 1)
+
+    layout = _plan_grid_layout(len(timestamps))
+    return {
+        "grid": grids[0],
+        "grids": grids,
+        "cols": layout["cols"],
+        "rows": layout["rows"],
+        "tile_w": layout["tile_w"],
+        "per_sheet": layout["per_sheet"],
+        "step": step,
+        "timestamps": timestamps,
+        "frame_files": [],
+    }
+
+
+def fetch(
+    url: str,
+    workdir: Path,
+    *,
+    want_video: bool,
+    want_danmaku: bool,
+    force: bool = False,
+    cache_meta: dict | None = None,
+) -> dict:
+    meta_path = workdir / "meta.json"
+    meta: dict | None = None
+    if not force and meta_path.is_file() and meta_path.stat().st_size > 0:
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            log("cache hit: meta.json (skip yt-dlp metadata)")
+        except Exception:
+            meta = None
+
+    if meta is None:
+        if not which("yt-dlp"):
+            raise SystemExit("yt-dlp not found in PATH")
+        # --dump-single-json prints the whole entry as JSON on stdout
+        proc = run([
+            "yt-dlp", "-q", "--no-warnings", "--no-playlist", "--dump-single-json", url,
+        ], timeout=180)
+        meta = json.loads(proc.stdout)
+        # bilibili sometimes wraps the entry in a single-item playlist
+        if meta.get("_type") == "playlist" and meta.get("entries"):
+            meta = meta["entries"][0]
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    info = _info_from_meta(meta, url)
+
+    audio = None if force else _find_cached_audio(workdir)
+    if audio is not None:
+        log(f"cache hit: {audio.name} (skip audio download)")
+    else:
+        if not which("yt-dlp"):
+            raise SystemExit("yt-dlp not found in PATH")
+        audio = workdir / "audio.m4a"
+        log("downloading audio ...")
+        run([
+            "yt-dlp", "-q", "--no-warnings", "--no-playlist", "-f", "bestaudio/best",
+            "-o", str(audio), url,
+        ], timeout=1800)
+        if not audio.exists():
+            candidates = [c for c in workdir.glob("audio.*") if c.name != "audio.raw"]
+            if not candidates:
+                raise RuntimeError("audio download produced no file")
+            audio = candidates[0]
 
     video = None
     if want_video:
-        log("downloading video (720p cap) ...")
-        video = workdir / "video.mp4"
-        try:
-            run([
-                "yt-dlp", "-q", "--no-warnings", "--no-playlist",
-                "-f", "bv*[height<=720]+ba/b[height<=720]/b",
-                "--merge-output-format", "mp4",
-                "-o", str(video), url,
-            ], timeout=3600)
-        except Exception as exc:  # video is optional
-            log(f"video download failed, continuing without frames: {exc}")
-            video = None
-        if video and not video.exists():
-            video = None
+        cached_vid = workdir / "video.mp4"
+        if not force and cached_vid.is_file() and cached_vid.stat().st_size > 0:
+            video = cached_vid
+            log("cache hit: video.mp4 (skip video download)")
+        else:
+            if not which("yt-dlp"):
+                raise SystemExit("yt-dlp not found in PATH")
+            log("downloading video (720p cap) ...")
+            video = workdir / "video.mp4"
+            try:
+                run([
+                    "yt-dlp", "-q", "--no-warnings", "--no-playlist",
+                    "-f", "bv*[height<=720]+ba/b[height<=720]/b",
+                    "--merge-output-format", "mp4",
+                    "-o", str(video), url,
+                ], timeout=3600)
+            except Exception as exc:  # video is optional
+                log(f"video download failed, continuing without frames: {exc}")
+                video = None
+            if video and not video.exists():
+                video = None
 
     danmaku = None
     if want_danmaku:
-        log("fetching danmaku ...")
-        try:
-            run([
-                "yt-dlp", "-q", "--no-warnings", "--no-playlist", "--skip-download",
-                "--write-subs", "--sub-langs", "danmaku", "--sub-format", "xml",
-                "-o", str(workdir / "danmaku"), url,
-            ], timeout=300)
-            hits = list(workdir.glob("danmaku*.xml"))
-            if hits:
-                danmaku = hits[0]
-        except Exception as exc:
-            log(f"danmaku unavailable: {exc}")
+        cached_dm = None if force else _find_cached_danmaku(workdir)
+        if cached_dm is not None:
+            danmaku = cached_dm
+            log(f"cache hit: {cached_dm.name} (skip danmaku fetch)")
+            if cache_meta is not None:
+                cache_meta["danmaku_fetched"] = True
+        elif not force and cache_meta and cache_meta.get("danmaku_fetched"):
+            log("cache hit: danmaku previously checked (empty, skip fetch)")
+        else:
+            if not which("yt-dlp"):
+                raise SystemExit("yt-dlp not found in PATH")
+            log("fetching danmaku ...")
+            try:
+                run([
+                    "yt-dlp", "-q", "--no-warnings", "--no-playlist", "--skip-download",
+                    "--write-subs", "--sub-langs", "danmaku", "--sub-format", "xml",
+                    "-o", str(workdir / "danmaku"), url,
+                ], timeout=300)
+                danmaku = _find_cached_danmaku(workdir)
+                if cache_meta is not None:
+                    cache_meta["danmaku_fetched"] = True
+            except Exception as exc:
+                log(f"danmaku unavailable: {exc}")
 
     return {"info": info, "audio": audio, "video": video, "danmaku": danmaku}
 
@@ -963,101 +1131,522 @@ def _detect_watermarks(rows: list[dict], *, total_frames: int) -> set[str]:
 
 
 
-def _join_in_frame(rows: list[dict]) -> list[dict]:
-    """帧内拼接：把同一帧里被 OCR 切成几块的一句歌词拼回去。
-
-    歌词常被切成「山顶的」+「白龙娘」两块，不拼的话后面跨帧合并也救不回来
-    （两块文本互不相似）。拼接规则：
-
-      - 同一帧（t 相同）
-      - y 中心差 < 字高的 0.8 倍（同一行）
-      - x 方向相邻（间隙 < 画面宽的 8%），或本来就是包含关系
-      - 左右顺序按 x 排，中间不加空格
-
-    Rion 强调的顺序：**先帧内拼接、再跨帧合并**。反过来的话，同一帧里的
-    两块会被当成两句分别合并，越并越碎。
-    """
-    if not rows:
-        return []
-    fw = rows[0].get("frame_w") or 1
-
-    by_t: dict[float, list[dict]] = {}
-    for r in rows:
-        by_t.setdefault(r["t"], []).append(r)
-
-    out: list[dict] = []
-    for t in sorted(by_t):
-        items = sorted(by_t[t], key=lambda r: r["x"])
-        cur: dict | None = None
-        for r in items:
-            if cur is None:
-                cur = dict(r)
-                continue
-            # 同一行：y 中心差 < 字高的 0.8 倍
-            same_row = abs((r["y"] + r["h"] / 2) - (cur["y"] + cur["h"] / 2)) < max(cur["h"], r["h"]) * 0.8
-            gap = r["x"] - (cur["x"] + cur["w"])
-            adjacent = gap < fw * 0.08
-            if same_row and adjacent:
-                # 拼起来：文本接上，框扩到并集
-                cur["text"] = cur["text"] + r["text"]
-                right = max(cur["x"] + cur["w"], r["x"] + r["w"])
-                cur["y"] = min(cur["y"], r["y"])
-                cur["h"] = max(cur["y"] + cur["h"], r["y"] + r["h"]) - cur["y"]
-                cur["w"] = right - cur["x"]
-                cur["score"] = min(cur.get("score", 1), r.get("score", 1))
-            else:
-                out.append(cur)
-                cur = dict(r)
-        if cur is not None:
-            out.append(cur)
-    return out
+_FULLWIDTH_TRANS = str.maketrans({
+    "（": "(", "）": ")", "：": ":", "，": ",", "。": ".",
+    "／": "/", "！": "!", "？": "?", "【": "[", "】": "]",
+    "「": "[", "」": "]", "『": "[", "』": "]", "—": "-",
+    "－": "-", "　": " ", "·": ".", "•": ".",
+})
+_NON_WORD_NORM_RE = re.compile(r"[\W_]+", flags=re.UNICODE)
+_DATA_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"\d+(?:\.\d+)?\s*%"
+    r"|\b\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?\b"
+    r"|\b\d+(?:\.\d+)?\s*[xX×倍]\b"
+    r"|\bvs\.?\b"
+    r"|\d+(?:\.\d+)?\s*(?:GB|MB|KB|TB|ms|fps|Hz|kHz|MHz|GHz|tok/s|tokens?/s|元|美元|万|亿|个百分点|个点)\b"
+    r"|[¥$]\s*\d+(?:\.\d+)?"
+    r")",
+    flags=re.IGNORECASE,
+)
+_PATH_OR_FLAG_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s]+|--[A-Za-z0-9][A-Za-z0-9_-]*|\b[A-Za-z0-9_-]+\.(?:json|py|exe|cpp|h|ts|tsx|js|md|yaml|yml|toml|png|mp4|gguf|safetensors|ckpt)\b)",
+    flags=re.IGNORECASE,
+)
+_TECH_PROPER_RE = re.compile(
+    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)+|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[0-9A-Za-z]*|[A-Za-z]{4,})\b"
+)
+_COMMON_NON_PROPER_EN = {
+    "this", "that", "with", "from", "have", "will", "your", "more", "open",
+    "next", "back", "home", "menu", "file", "edit", "view", "help", "save",
+    "load", "copy", "auto", "mode", "info", "list", "show", "hide", "stop",
+    "start", "close", "click", "error", "warning", "master", "default",
+    "local", "online", "status", "running", "active", "ready", "done",
+}
 
 
-def _similar(a: str, b: str) -> bool:
-    """两段 OCR 文本是不是「同一句的不同认法」。"""
-    if a == b:
-        return True
-    if a in b or b in a:
-        return True
-    from difflib import SequenceMatcher
-    return SequenceMatcher(None, a, b).ratio() >= 0.7
+def _norm_ocr_for_sim(text: str) -> str:
+    """Lightweight normalization for OCR similarity: full-width -> half-width, collapse spaces, lowercase."""
+    s = text.translate(_FULLWIDTH_TRANS)
+    s = re.sub(r"\s+", "", s)
+    return s.lower()
 
 
-def _merge_ocr_rows(rows: list[dict], *, max_gap: float = 2.0) -> list[dict]:
-    """跨帧合并同一句歌词的不同 OCR 版本。
+def _norm_for_transcript(text: str) -> str:
+    return _NON_WORD_NORM_RE.sub("", text.translate(_FULLWIDTH_TRANS)).lower()
 
-    两条防误伤规则（Rion 提的）：
-      - 短句（<=3 字）且文本不完全相同 → 一律不合并，副歌反复叠词时最容易吞句
-      - 合并前校验坐标：中心点偏移超过画面宽高 15% 就判定不是同一句
+
+def _has_data_signal(text: str) -> bool:
+    """Return True if text carries concrete numeric metrics, ratios, comparisons, or units."""
+    return bool(_DATA_SIGNAL_RE.search(text.translate(_FULLWIDTH_TRANS)))
+
+
+def _extract_protected_tokens(text: str) -> list[str]:
+    """Extract paths, CLI flags, filenames, and English/tech proper nouns that must not be folded if missing from transcript."""
+    norm = text.translate(_FULLWIDTH_TRANS)
+    tokens: list[str] = []
+    for m in _PATH_OR_FLAG_RE.finditer(norm):
+        tokens.append(m.group(0))
+    for m in _TECH_PROPER_RE.finditer(norm):
+        tok = m.group(0)
+        if tok.lower() in _COMMON_NON_PROPER_EN:
+            continue
+        tokens.append(tok)
+    return list(dict.fromkeys(tokens))
+
+
+def _save_ocr_raw(
+    path: Path,
+    *,
+    mode: str,
+    frame_strategy: str,
+    step: float,
+    total_frames: int,
+    timestamps: list[tuple[int, float, str]],
+    rows: list[dict],
+) -> None:
+    fw = rows[0].get("frame_w", 0) if rows else 0
+    fh = rows[0].get("frame_h", 0) if rows else 0
+    payload = {
+        "version": 4,
+        "mode": mode,
+        "frame_strategy": frame_strategy,
+        "step": round(float(step), 3),
+        "total_frames": int(total_frames),
+        "frame_w": int(fw),
+        "frame_h": int(fh),
+        "timestamps": [[int(i), round(float(t), 3), str(ts)] for i, t, ts in timestamps],
+        "rows": rows,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _load_ocr_raw(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("rows"), list):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _join_in_frame(rows: list[dict], *, mode: str = "normal") -> list[dict]:
+    """帧内拼接：把同一帧里被 OCR 切成几块的同一行文字拼回去。
+
+    - lyrics 模式保留 v3 原有按 x 排序拼接逻辑，确保零回归。
+    - normal 模式先按 y 中心聚行，再按 x 排序拼接（防多栏 UI / 多行 PPT 交错），
+      英文词块间自动补空格，并对同帧重复块去重。
     """
     if not rows:
         return []
     fw = rows[0].get("frame_w") or 1
     fh = rows[0].get("frame_h") or 1
 
-    merged: list[dict] = []
-    for r in sorted(rows, key=lambda x: x["t"]):
-        hit = None
-        for m in reversed(merged[-8:]):
-            if r["t"] - m["t"] > max_gap:
+    by_t: dict[float, list[dict]] = {}
+    for r in rows:
+        by_t.setdefault(r["t"], []).append(r)
+
+    if mode == "lyrics":
+        out: list[dict] = []
+        for t in sorted(by_t):
+            items = sorted(by_t[t], key=lambda r: r["x"])
+            cur: dict | None = None
+            for r in items:
+                if cur is None:
+                    cur = dict(r)
+                    continue
+                same_row = abs((r["y"] + r["h"] / 2) - (cur["y"] + cur["h"] / 2)) < max(cur["h"], r["h"]) * 0.8
+                gap = r["x"] - (cur["x"] + cur["w"])
+                adjacent = gap < fw * 0.08
+                if same_row and adjacent:
+                    cur["text"] = cur["text"] + r["text"]
+                    right = max(cur["x"] + cur["w"], r["x"] + r["w"])
+                    cur["y"] = min(cur["y"], r["y"])
+                    cur["h"] = max(cur["y"] + cur["h"], r["y"] + r["h"]) - cur["y"]
+                    cur["w"] = right - cur["x"]
+                    cur["score"] = min(cur.get("score", 1), r.get("score", 1))
+                else:
+                    out.append(cur)
+                    cur = dict(r)
+            if cur is not None:
+                out.append(cur)
+        return out
+
+    # normal mode: cluster into visual rows first, then sort each row by x
+    out = []
+    for t in sorted(by_t):
+        frame_items = sorted(by_t[t], key=lambda r: (r["y"] + r["h"] / 2, r["x"]))
+        row_groups: list[dict] = []
+        for r in frame_items:
+            cy = r["y"] + r["h"] / 2
+            best_g = None
+            best_dy = float("inf")
+            for g in row_groups:
+                dy = abs(cy - g["cy"])
+                if dy < max(g["h"], r["h"]) * 0.75 and dy < best_dy:
+                    best_dy = dy
+                    best_g = g
+            if best_g is not None:
+                best_g["items"].append(r)
+                n = len(best_g["items"])
+                best_g["cy"] += (cy - best_g["cy"]) / n
+                best_g["h"] = max(best_g["h"], r["h"])
+            else:
+                row_groups.append({"cy": cy, "h": r["h"], "items": [r]})
+
+        frame_joined: list[dict] = []
+        for g in sorted(row_groups, key=lambda x: x["cy"]):
+            items = sorted(g["items"], key=lambda r: r["x"])
+            cur = None
+            for r in items:
+                if cur is None:
+                    cur = dict(r)
+                    continue
+                gap = r["x"] - (cur["x"] + cur["w"])
+                adjacent = gap < fw * 0.08
+                if adjacent:
+                    left_t = cur["text"]
+                    right_t = r["text"]
+                    need_space = (
+                        bool(left_t) and bool(right_t)
+                        and left_t[-1].isascii() and left_t[-1].isalnum()
+                        and right_t[0].isascii() and right_t[0].isalnum()
+                    )
+                    cur["text"] = f"{left_t} {right_t}" if need_space else (left_t + right_t)
+                    right = max(cur["x"] + cur["w"], r["x"] + r["w"])
+                    cur["y"] = min(cur["y"], r["y"])
+                    cur["h"] = max(cur["y"] + cur["h"], r["y"] + r["h"]) - cur["y"]
+                    cur["w"] = right - cur["x"]
+                    cur["score"] = round(min(cur.get("score", 1.0), r.get("score", 1.0)), 3)
+                else:
+                    frame_joined.append(cur)
+                    cur = dict(r)
+            if cur is not None:
+                frame_joined.append(cur)
+
+        # In-frame dedup: collapse exact normalized duplicates or near-position containment
+        dedup_frame: list[dict] = []
+        for r in frame_joined:
+            r_norm = _norm_ocr_for_sim(r["text"])
+            rcx = r["x"] + r["w"] / 2
+            rcy = r["y"] + r["h"] / 2
+            matched = None
+            for prev in dedup_frame:
+                p_norm = _norm_ocr_for_sim(prev["text"])
+                if r_norm == p_norm:
+                    matched = prev
+                    break
+                if (len(r_norm) >= 4 and len(p_norm) >= 4) and (r_norm in p_norm or p_norm in r_norm):
+                    pcx = prev["x"] + prev["w"] / 2
+                    pcy = prev["y"] + prev["h"] / 2
+                    if abs(rcx - pcx) <= fw * 0.15 and abs(rcy - pcy) <= fh * 0.10:
+                        matched = prev
+                        break
+            if matched is None:
+                dedup_frame.append(r)
+            else:
+                if (len(r["text"]) > len(matched["text"]) and r.get("score", 0) >= matched.get("score", 0) - 0.1) or (
+                    len(r["text"]) == len(matched["text"]) and r.get("score", 0) > matched.get("score", 0)
+                ):
+                    matched["text"] = r["text"]
+                    matched["score"] = max(matched.get("score", 0), r.get("score", 0))
+        out.extend(dedup_frame)
+    return out
+
+
+def _similar(a: str, b: str, *, normalize: bool = False) -> bool:
+    """两段 OCR 文本是不是「同一句的不同认法」。"""
+    if normalize:
+        a = _norm_ocr_for_sim(a)
+        b = _norm_ocr_for_sim(b)
+    if a == b:
+        return True
+    if a and b and (a in b or b in a):
+        return True
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, a, b).ratio() >= 0.7
+
+
+def _merge_ocr_rows(
+    rows: list[dict],
+    *,
+    mode: str = "normal",
+    max_gap: float = 2.0,
+    frame_timestamps: list[float] | None = None,
+) -> list[dict]:
+    """跨帧合并同一块文字的不同 OCR 版本。
+
+    - lyrics 模式保留 v3 原有实现（回看 8 条 + 2.0s 窗口），确保零回归。
+    - normal 模式修复两处结构性 bug：
+      1. 取消 merged[-8:] 截断，扫描所有时间窗内活跃候选；
+      2. 用 last_t（而非首次出现 t）判窗口，持续多帧文本可完整合并为 [t - last_t]；
+      3. 支持非均匀采样帧间隔，并做轻量标点/空格归一化后比对相似度。
+    """
+    if not rows:
+        return []
+    fw = rows[0].get("frame_w") or 1
+    fh = rows[0].get("frame_h") or 1
+
+    if mode == "lyrics":
+        merged: list[dict] = []
+        for r in sorted(rows, key=lambda x: x["t"]):
+            hit = None
+            for m in reversed(merged[-8:]):
+                if r["t"] - m["t"] > max_gap:
+                    break
+                if len(r["text"]) <= 3 and len(m["text"]) <= 3 and r["text"] != m["text"]:
+                    continue
+                if not _similar(r["text"], m["text"]):
+                    continue
+                dx = abs((r["x"] + r["w"] / 2) - (m["x"] + m["w"] / 2))
+                dy = abs((r["y"] + r["h"] / 2) - (m["y"] + m["h"] / 2))
+                if dx > fw * 0.15 or dy > fh * 0.15:
+                    continue
+                hit = m
                 break
-            if len(r["text"]) <= 3 and len(m["text"]) <= 3 and r["text"] != m["text"]:
+            if hit is None:
+                merged.append(dict(r))
+            else:
+                if len(r["text"]) > len(hit["text"]):
+                    hit["text"] = r["text"]
+                hit["last_t"] = r["t"]
+        return merged
+
+    # Build adjacent-frame lookup for non-uniform frame schedules
+    sorted_fts = sorted({round(float(t), 1) for t in frame_timestamps}) if frame_timestamps else []
+    next_ft_gap: dict[float, float] = {}
+    for i in range(len(sorted_fts) - 1):
+        next_ft_gap[sorted_fts[i]] = sorted_fts[i + 1] - sorted_fts[i]
+
+    merged = []
+    for r in sorted(rows, key=lambda x: (x["t"], x["y"], x["x"])):
+        rt = r["t"]
+        r_norm = _norm_ocr_for_sim(r["text"])
+        hit = None
+        for m in reversed(merged):
+            m_last_t = m.get("last_t", m["t"])
+            dt = rt - m_last_t
+            if dt < 0:
                 continue
-            if not _similar(r["text"], m["text"]):
+            eff_gap = max_gap
+            adj_gap = next_ft_gap.get(round(float(m_last_t), 1))
+            if adj_gap is not None and adj_gap * 1.2 + 0.5 > eff_gap:
+                eff_gap = adj_gap * 1.2 + 0.5
+            if dt > eff_gap:
+                continue
+            m_norm = _norm_ocr_for_sim(m["text"])
+            if len(r_norm) <= 3 and len(m_norm) <= 3 and r_norm != m_norm:
+                continue
+            if _has_data_signal(r["text"]) and _has_data_signal(m["text"]):
+                if re.findall(r"\d+(?:\.\d+)?", r["text"]) != re.findall(r"\d+(?:\.\d+)?", m["text"]):
+                    continue
+            if not _similar(r_norm, m_norm, normalize=False):
                 continue
             dx = abs((r["x"] + r["w"] / 2) - (m["x"] + m["w"] / 2))
             dy = abs((r["y"] + r["h"] / 2) - (m["y"] + m["h"] / 2))
             if dx > fw * 0.15 or dy > fh * 0.15:
-                continue  # 位置跳太远，不是同一句
+                continue
             hit = m
             break
+
         if hit is None:
-            merged.append(dict(r))
+            item = dict(r)
+            item["last_t"] = rt
+            item["last_ts"] = r["ts"]
+            item["_hit_frames"] = {rt}
+            item["_scores"] = [float(r.get("score", 1.0))]
+            merged.append(item)
         else:
-            if len(r["text"]) > len(hit["text"]):
+            hit["_hit_frames"].add(rt)
+            r_score = float(r.get("score", 1.0))
+            hit["_scores"].append(r_score)
+            cur_best = max(hit["_scores"])
+            if (len(r["text"]) > len(hit["text"]) and r_score >= hit.get("score", 0.0) - 0.10) or (
+                len(r["text"]) == len(hit["text"]) and r_score > hit.get("score", 0.0)
+            ):
                 hit["text"] = r["text"]
-            hit["last_t"] = r["t"]
+            hit["score"] = round(cur_best, 3)
+            if rt >= hit.get("last_t", hit["t"]):
+                hit["last_t"] = rt
+                hit["last_ts"] = r["ts"]
+
+    for m in merged:
+        m["hit_count"] = len(m.pop("_hit_frames", {m["t"]}))
+        m.pop("_scores", None)
     return merged
+
+
+def _fold_static_ui(rows: list[dict], *, total_frames: int) -> tuple[list[dict], list[str]]:
+    """Fold short, non-data UI labels that recur at similar positions across >=40% of frames."""
+    if not rows or total_frames < 10:
+        return rows, []
+    fw = rows[0].get("frame_w") or 1
+    fh = rows[0].get("frame_h") or 1
+    min_frames = max(3, int(math.ceil(total_frames * 0.40)))
+
+    groups: list[dict] = []
+    for idx, r in enumerate(rows):
+        norm = _norm_ocr_for_sim(r["text"])
+        rcx = r["x"] + r["w"] / 2
+        rcy = r["y"] + r["h"] / 2
+        placed = False
+        for g in groups:
+            if g["norm"] == norm and abs(rcx - g["cx"]) <= fw * 0.18 and abs(rcy - g["cy"]) <= fh * 0.15:
+                g["indices"].append(idx)
+                g["hits"] += int(r.get("hit_count", 1))
+                placed = True
+                break
+        if not placed:
+            groups.append({
+                "norm": norm,
+                "cx": rcx,
+                "cy": rcy,
+                "text": r["text"],
+                "indices": [idx],
+                "hits": int(r.get("hit_count", 1)),
+            })
+
+    drop_indices: set[int] = set()
+    folded_labels: list[str] = []
+    seen_labels: set[str] = set()
+    for g in groups:
+        if g["hits"] < min_frames:
+            continue
+        rep = g["text"].strip()
+        if len(rep) > 14 or _has_data_signal(rep):
+            continue
+        drop_indices.update(g["indices"])
+        if g["norm"] not in seen_labels:
+            seen_labels.add(g["norm"])
+            folded_labels.append(rep)
+
+    kept = [r for i, r in enumerate(rows) if i not in drop_indices]
+    return kept, folded_labels
+
+
+def _fold_transcript_subtitles(
+    rows: list[dict],
+    transcript: list[dict] | None,
+    *,
+    pad: float = 5.0,
+) -> tuple[list[dict], int]:
+    """Fold hard-coded on-screen subtitles that duplicate transcript in [t-pad, last_t+pad].
+
+    Hard protection rules (never fold if any holds):
+      1. Contains concrete numeric data / comparison / metrics / units.
+      2. Contains path, CLI flag, filename, or English/tech proper noun not present verbatim in transcript window.
+    """
+    if not rows or not transcript:
+        return rows, 0
+
+    from difflib import SequenceMatcher
+
+    kept: list[dict] = []
+    folded_count = 0
+    for r in rows:
+        text = r["text"].strip()
+        t0 = float(r["t"]) - pad
+        t1 = float(r.get("last_t", r["t"])) + pad
+        win_segs = [s["text"] for s in transcript if float(s.get("end", 0.0)) >= t0 and float(s.get("start", 0.0)) <= t1]
+        if not win_segs:
+            kept.append(r)
+            continue
+
+        win_raw = " ".join(win_segs)
+        ocr_norm = _norm_for_transcript(text)
+        win_norm = _norm_for_transcript(win_raw)
+        if len(ocr_norm) < 4 or not win_norm:
+            kept.append(r)
+            continue
+
+        sm = SequenceMatcher(None, ocr_norm, win_norm)
+        sim = sm.ratio()
+        matched_chars = sum(b.size for b in sm.get_matching_blocks())
+        cov = matched_chars / max(len(ocr_norm), 1)
+        is_dup = (sim >= 0.75) or (len(ocr_norm) >= 6 and cov >= 0.85)
+        if not is_dup:
+            kept.append(r)
+            continue
+
+        # Hard protection 1: concrete numbers / comparisons / metrics
+        if _has_data_signal(text):
+            kept.append(r)
+            continue
+
+        # Hard protection 2: paths / flags / tech proper nouns missing from transcript window
+        win_lower = win_raw.translate(_FULLWIDTH_TRANS).lower()
+        protected_missing = False
+        for tok in _extract_protected_tokens(text):
+            if tok.lower() not in win_lower:
+                protected_missing = True
+                break
+        if protected_missing:
+            kept.append(r)
+            continue
+
+        folded_count += 1
+
+    return kept, folded_count
+
+
+def _pack_same_row_normal(rows: list[dict], *, max_line_len: int = 180) -> list[dict]:
+    """Pack blocks sharing the exact same [t, last_t] span and horizontal y-row with ' | '.
+
+    Preserves multi-column UI cards and tabular PPT slides on single readable lines
+    without dropping any text or numeric data.
+    """
+    if not rows:
+        return []
+    by_span: dict[tuple, list[dict]] = {}
+    span_order: list[tuple] = []
+    for r in rows:
+        key = (r["t"], r.get("last_t", r["t"]), r["ts"], r.get("last_ts", r["ts"]))
+        if key not in by_span:
+            by_span[key] = []
+            span_order.append(key)
+        by_span[key].append(r)
+
+    out: list[dict] = []
+    for key in sorted(span_order, key=lambda k: (k[0], k[1])):
+        items = sorted(by_span[key], key=lambda r: (r["y"] + r["h"] / 2, r["x"]))
+        row_groups: list[dict] = []
+        for r in items:
+            cy = r["y"] + r["h"] / 2
+            best_g = None
+            best_dy = float("inf")
+            for g in row_groups:
+                dy = abs(cy - g["cy"])
+                if dy < max(g["h"], r["h"]) * 0.9 and dy < best_dy:
+                    best_dy = dy
+                    best_g = g
+            if best_g is not None:
+                best_g["items"].append(r)
+                n = len(best_g["items"])
+                best_g["cy"] += (cy - best_g["cy"]) / n
+                best_g["h"] = max(best_g["h"], r["h"])
+            else:
+                row_groups.append({"cy": cy, "h": r["h"], "items": [r]})
+
+        for g in sorted(row_groups, key=lambda x: x["cy"]):
+            g_items = sorted(g["items"], key=lambda r: r["x"])
+            cur: dict | None = None
+            for r in g_items:
+                if cur is None:
+                    cur = dict(r)
+                    continue
+                cand = cur["text"] + " | " + r["text"]
+                if len(cand) <= max_line_len:
+                    cur["text"] = cand
+                    cur["score"] = round(min(float(cur.get("score", 1.0)), float(r.get("score", 1.0))), 3)
+                else:
+                    out.append(cur)
+                    cur = dict(r)
+            if cur is not None:
+                out.append(cur)
+    return out
 
 
 def _ocr_collect(frame_info: dict) -> list[dict]:
@@ -1122,16 +1711,27 @@ def _ocr_collect(frame_info: dict) -> list[dict]:
     return all_rows
 
 
-def _ocr_postprocess(all_rows: list[dict], *, total_frames: int) -> list[dict]:
-    """判水印 → 帧内拼接 → 去重 → 跨帧合并。
-
-    顺序不能换，每一步都在为下一步准备正确的输入：
-      - 判水印必须在全量上（理由见 `_ocr_collect`）
-      - 拼接必须在去重之前：同一句被切成两块时，先去重会把上一帧已有的那半
-        滤掉，只剩另一半，就拼不起来了
-      - 去重之后才能跨帧合并（合并关心的是「文本变了」，不是「又出现一次」）
-    """
+def _ocr_postprocess(
+    all_rows: list[dict],
+    *,
+    total_frames: int,
+    mode: str = "normal",
+    frame_step: float | None = None,
+    frame_timestamps: list[float] | None = None,
+    transcript: list[dict] | None = None,
+    return_meta: bool = False,
+):
+    """判水印 → 帧内拼接 → 跨帧合并 → (normal 模式) 常驻 UI 折叠 + 口播重合硬字幕折叠。"""
     if not all_rows:
+        if return_meta:
+            return {
+                "rows": [],
+                "raw_count": 0,
+                "folded_ui": [],
+                "folded_subtitles": 0,
+                "low_conf_count": 0,
+                "review_items": [],
+            }
         return []
     total = len(all_rows)
     fw = all_rows[0].get("frame_w") or 1
@@ -1143,37 +1743,137 @@ def _ocr_postprocess(all_rows: list[dict], *, total_frames: int) -> list[dict]:
             rows = [r for r in all_rows if r["id"] not in drop]
             log(f"watermark filter dropped {len(drop)}/{total} rows (position-locked, edge, same text)")
 
-    joined = _join_in_frame(rows)
+    joined = _join_in_frame(rows, mode=mode)
 
-    by_t: dict[float, list[dict]] = {}
-    for r in joined:
-        by_t.setdefault(r["t"], []).append(r)
-    prev_texts = set()
-    deduped: list[dict] = []
-    for t in sorted(by_t):
-        curr = {r["text"] for r in by_t[t]}
-        for r in by_t[t]:
-            if r["text"] not in prev_texts:
-                deduped.append(r)
-        prev_texts = curr
+    if mode == "lyrics":
+        by_t: dict[float, list[dict]] = {}
+        for r in joined:
+            by_t.setdefault(r["t"], []).append(r)
+        prev_texts = set()
+        deduped: list[dict] = []
+        for t in sorted(by_t):
+            curr = {r["text"] for r in by_t[t]}
+            for r in by_t[t]:
+                if r["text"] not in prev_texts:
+                    deduped.append(r)
+            prev_texts = curr
+        merged = _merge_ocr_rows(deduped, mode="lyrics", max_gap=2.0)
+        log(f"OCR (lyrics): {total} blocks -> {len(joined)} joined -> {len(deduped)} changed -> {len(merged)} merged")
+        if return_meta:
+            return {
+                "rows": merged,
+                "raw_count": total,
+                "folded_ui": [],
+                "folded_subtitles": 0,
+                "low_conf_count": sum(1 for r in merged if r.get("score", 1.0) < 0.75),
+                "review_items": [],
+            }
+        return merged
 
-    merged = _merge_ocr_rows(deduped)
-    log(f"OCR: {total} blocks -> {len(joined)} joined -> {len(deduped)} changed -> {len(merged)} merged")
-    return merged
+    # normal mode: unified adaptive merge without prev_texts truncation
+    effective_gap = max(2.0, float(frame_step or 15.0) * 1.5)
+    merged = _merge_ocr_rows(
+        joined,
+        mode="normal",
+        max_gap=effective_gap,
+        frame_timestamps=frame_timestamps,
+    )
+    after_ui, folded_ui = _fold_static_ui(merged, total_frames=total_frames)
+    after_subs, folded_subs = _fold_transcript_subtitles(after_ui, transcript)
+
+    # Collect review items before row-packing so individual low-conf/short fragments stay accurate
+    review_items: list[dict] = []
+    for r in after_subs:
+        sc = float(r.get("score", 1.0))
+        txt = r["text"].strip()
+        reasons: list[str] = []
+        if sc < 0.75:
+            reasons.append("低置信")
+        if len(txt) <= 2:
+            reasons.append("短词")
+        if reasons:
+            review_items.append({
+                "ts": r["ts"],
+                "last_ts": r.get("last_ts", r["ts"]),
+                "text": txt,
+                "score": round(sc, 3),
+                "reason": "/".join(reasons),
+            })
+
+    final_rows = _pack_same_row_normal(after_subs)
+    low_conf_count = sum(1 for r in final_rows if float(r.get("score", 1.0)) < 0.75)
+
+    log(
+        f"OCR (normal): {total} blocks -> {len(joined)} joined -> {len(merged)} merged "
+        f"-> {len(after_subs)} filtered -> {len(final_rows)} packed "
+        f"(ui_folded={len(folded_ui)}, sub_folded={folded_subs}, low_conf={low_conf_count})"
+    )
+    if return_meta:
+        return {
+            "rows": final_rows,
+            "raw_count": total,
+            "folded_ui": folded_ui,
+            "folded_subtitles": folded_subs,
+            "low_conf_count": low_conf_count,
+            "review_items": review_items,
+        }
+    return final_rows
 
 
-def ocr_frames(frame_info: dict | None) -> list[dict]:
-    """对抽帧得到的每一格跑 OCR，提取画面花字与字幕条。
-
-    结果带坐标（x/y/w/h + frame_w/frame_h），这样才能按「行为」而不是按
-    「文字内容」判水印 —— 换个 UP 主不用改代码。
-    """
+def ocr_frames(
+    frame_info: dict | None,
+    *,
+    mode: str = "normal",
+    workdir: Path | None = None,
+    frame_strategy: str = "uniform",
+    transcript: list[dict] | None = None,
+    return_meta: bool = False,
+):
+    """对抽帧得到的每一格跑 OCR，提取画面花字与字幕条并落盘 ocr_raw*.json。"""
     if not frame_info or not frame_info.get("frame_files"):
+        if return_meta:
+            return {
+                "rows": [],
+                "raw_count": 0,
+                "folded_ui": [],
+                "folded_subtitles": 0,
+                "low_conf_count": 0,
+                "review_items": [],
+            }
         return []
     all_rows = _ocr_collect(frame_info)
+    if workdir is not None:
+        raw_name = "ocr_raw_lyrics.json" if mode == "lyrics" else "ocr_raw.json"
+        _save_ocr_raw(
+            workdir / raw_name,
+            mode=mode,
+            frame_strategy=frame_strategy,
+            step=float(frame_info.get("step") or 0.0),
+            total_frames=len(frame_info["frame_files"]),
+            timestamps=frame_info.get("timestamps") or [],
+            rows=all_rows,
+        )
     if not all_rows:
+        if return_meta:
+            return {
+                "rows": [],
+                "raw_count": 0,
+                "folded_ui": [],
+                "folded_subtitles": 0,
+                "low_conf_count": 0,
+                "review_items": [],
+            }
         return []
-    return _ocr_postprocess(all_rows, total_frames=len(frame_info["frame_files"]))
+    fts = [float(t) for _, t, _ in (frame_info.get("timestamps") or [])]
+    return _ocr_postprocess(
+        all_rows,
+        total_frames=len(frame_info["frame_files"]),
+        mode=mode,
+        frame_step=float(frame_info.get("step") or 15.0),
+        frame_timestamps=fts,
+        transcript=transcript,
+        return_meta=return_meta,
+    )
 
 
 # ---------------------------------------------------------------- lyrics
@@ -1356,7 +2056,12 @@ def lyrics_pipeline(
         ocr_count = 0
     else:
         ocr_count = len(kept_files)
-        lyrics_rows = ocr_frames({"frame_files": kept_files, "timestamps": kept_ts})
+        lyrics_rows = ocr_frames(
+            {"frame_files": kept_files, "timestamps": kept_ts, "step": 1.0 / fps},
+            mode="lyrics",
+            workdir=workdir,
+            frame_strategy="lyrics_2fps",
+        )
 
     return _build_lyrics_outputs(
         lyrics_rows,
@@ -1379,6 +2084,7 @@ def build_context(
     outdir: Path,
     *,
     lyrics_info: dict | None = None,
+    ocr_meta: dict | None = None,
 ) -> Path:
     """Write the pack a model reads: what it is, what is said, what the room thinks."""
     header_lines: list[str] = []
@@ -1420,11 +2126,38 @@ def build_context(
         tr_lines.append("")
 
     ocr_lines: list[str] = []
-    if ocr_rows:
+    if ocr_rows or (ocr_meta and ocr_meta.get("raw_count", 0) > 0):
         ocr_lines.append("## 画面文字 / on-screen text\n")
+        if ocr_meta is not None:
+            raw_count = ocr_meta.get("raw_count", len(ocr_rows))
+            folded_ui = ocr_meta.get("folded_ui") or []
+            folded_subs = int(ocr_meta.get("folded_subtitles", 0))
+            low_conf = int(ocr_meta.get("low_conf_count", 0))
+            ocr_lines.append(
+                f"> 原始 {raw_count} 块 → 压缩后 {len(ocr_rows)} 条"
+                f"（已折叠常驻界面 {len(folded_ui)} 项、口播重合硬字幕 {folded_subs} 条；"
+                f"低置信度 ⚠️ {low_conf} 条，完整坐标见 `ocr_raw.json`）。"
+            )
+            if folded_ui:
+                ocr_lines.append(f"> 常驻界面元素（已折叠）：{'、'.join(folded_ui)}")
+            ocr_lines.append("")
         for row in ocr_rows:
-            ocr_lines.append(f"- [{row['ts']}] {row['text']}")
+            ts = row["ts"]
+            last_ts = row.get("last_ts", ts)
+            span_str = f"{ts}-{last_ts}" if (last_ts and last_ts != ts) else ts
+            mark = " ⚠️" if float(row.get("score", 1.0)) < 0.75 else ""
+            ocr_lines.append(f"- [{span_str}] {row['text']}{mark}")
         ocr_lines.append("")
+        review_items = (ocr_meta.get("review_items") or []) if ocr_meta else []
+        if review_items:
+            ocr_lines.append("### 待核对 / low-confidence OCR\n")
+            max_review = 15
+            for item in review_items[:max_review]:
+                span_str = f"{item['ts']}-{item['last_ts']}" if (item.get("last_ts") and item["last_ts"] != item["ts"]) else item["ts"]
+                ocr_lines.append(f"- [{span_str}] {item['text']} (score={item['score']:.2f}, {item['reason']})")
+            if len(review_items) > max_review:
+                ocr_lines.append(f"> 其余 {len(review_items) - max_review} 条待核对记录见 `ocr_raw.json`。")
+            ocr_lines.append("")
 
     lyrics_lines: list[str] = []
     if lyrics_info is not None:
@@ -1533,29 +2266,143 @@ def main(argv: list[str] | None = None) -> int:
                          "use 0 to OCR every frame (static-background MVs)")
     ap.add_argument("--sheet-engine", default="pil", choices=["pil", "ffmpeg"],
                     help="contact sheet rendering engine (default: pil)")
+    ap.add_argument("--force", action="store_true",
+                    help="ignore cached artifacts and force a full pipeline rerun")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="offline rebuild: read existing meta/transcript/danmaku/ocr_raw from output dir and rewrite context.md")
     args = ap.parse_args(argv)
 
-    workdir = Path(args.out) if args.out else Path.cwd() / "out" / re.sub(r"[^0-9A-Za-z_-]+", "_", args.url)[-40:]
+    raw_source = args.url
+    source_path = Path(raw_source)
+    is_local_dir = source_path.is_dir()
+    is_local_file = source_path.is_file()
+
+    if args.rebuild:
+        if args.out:
+            workdir = Path(args.out)
+        elif is_local_dir:
+            workdir = source_path
+        else:
+            workdir = Path.cwd() / "out" / _default_out_name(raw_source, is_local=is_local_file)
+        if not workdir.is_dir():
+            raise SystemExit(f"--rebuild target directory does not exist: {workdir}")
+        prepare_env(workdir)
+        cache_meta = _load_cache_meta(workdir)
+        meta_path = workdir / "meta.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            info = _info_from_meta(meta, raw_source)
+        else:
+            info = {
+                "title": workdir.name,
+                "uploader": "",
+                "duration": 0,
+                "upload_date": "",
+                "view_count": None,
+                "like_count": None,
+                "description": "",
+                "webpage_url": raw_source,
+                "id": workdir.name,
+                "extractor": "local",
+            }
+        tr_meta = cache_meta.get("transcript") or {}
+        if tr_meta.get("detected_language"):
+            info["detected_language"] = tr_meta["detected_language"]
+            info["language_probability"] = tr_meta.get("language_probability")
+
+        tr_path = workdir / "transcript.json"
+        tr: list[dict] = json.loads(tr_path.read_text(encoding="utf-8")) if tr_path.is_file() else []
+        log(f"rebuild: loaded transcript.json ({len(tr)} segments)")
+
+        dm_file = _find_cached_danmaku(workdir)
+        dm = parse_danmaku(dm_file)
+        if dm and not (workdir / "danmaku.txt").is_file():
+            with io.open(workdir / "danmaku.txt", "w", encoding="utf-8") as fh:
+                for row in dm:
+                    fh.write(f"[{row['t']:6.1f}] {row['text']}\n")
+
+        ocr_raw = _load_ocr_raw(workdir / "ocr_raw.json")
+        frame_info = _load_frame_info_from_cache(workdir, ocr_raw=ocr_raw)
+        if args.no_ocr or not ocr_raw:
+            ocr_meta = None
+            ocr_rows: list[dict] = []
+            if not args.no_ocr and not ocr_raw:
+                log("rebuild: ocr_raw.json not found; skipping on-screen OCR section")
+        else:
+            fts = [float(item[1]) for item in (ocr_raw.get("timestamps") or []) if isinstance(item, list) and len(item) >= 2]
+            ocr_meta = _ocr_postprocess(
+                ocr_raw["rows"],
+                total_frames=int(ocr_raw.get("total_frames") or len(fts) or 1),
+                mode="normal",
+                frame_step=float(ocr_raw.get("step") or (frame_info["step"] if frame_info else 15.0)),
+                frame_timestamps=fts,
+                transcript=tr,
+                return_meta=True,
+            )
+            ocr_rows = ocr_meta["rows"]
+
+        ctx = build_context(info, tr, dm, frame_info, ocr_rows, workdir, ocr_meta=ocr_meta)
+        log(f"rebuild done -> {ctx}")
+        print()
+        print(f"  context : {ctx}")
+        print(f"  segments: {len(tr)}   danmaku: {len(dm)}   frames: {'yes' if frame_info else 'no'}   ocr: {len(ocr_rows)}")
+        return 0
+
+    skip_resolve = is_local_file or (
+        bool(args.out) and not args.force and (Path(args.out) / "meta.json").is_file()
+    )
+    resolved_url = raw_source if skip_resolve else resolve_url(raw_source)
+    workdir = Path(args.out) if args.out else Path.cwd() / "out" / _default_out_name(resolved_url, is_local=is_local_file)
     workdir.mkdir(parents=True, exist_ok=True)
     prepare_env(workdir)
+    cache_meta = {} if args.force else _load_cache_meta(workdir)
 
     want_video = not args.no_video and (args.lyrics or args.frames > 0)
-    local_path = Path(args.url)
-    if local_path.is_file():
-        log(f"local source: {local_path.resolve()}")
-        bundle = load_local_video(local_path, want_video=want_video)
+    if is_local_file:
+        log(f"local source: {source_path.resolve()}")
+        bundle = load_local_video(source_path, want_video=want_video)
     else:
-        url = resolve_url(args.url)
-        log(f"source: {url}")
-        bundle = fetch(url, workdir, want_video=want_video, want_danmaku=not args.no_danmaku)
+        log(f"source: {resolved_url}")
+        bundle = fetch(
+            resolved_url,
+            workdir,
+            want_video=want_video,
+            want_danmaku=not args.no_danmaku,
+            force=args.force,
+            cache_meta=cache_meta,
+        )
     info = bundle["info"]
 
-    raw = to_raw(bundle["audio"], workdir)
-    lang = None if args.lang == "auto" else args.lang
-    tr, lang_info = transcribe(raw, workdir, model_name=args.model, model_dir=args.model_dir, lang=lang, device=args.device)
-    if lang_info.get("language"):
-        info["detected_language"] = lang_info["language"]
-        info["language_probability"] = lang_info["probability"]
+    initial_prompt_hash = ""
+    tr_path = workdir / "transcript.json"
+    tr_cache = cache_meta.get("transcript") or {}
+    tr_hit = (
+        not args.force
+        and tr_path.is_file()
+        and tr_cache.get("model") == args.model
+        and tr_cache.get("lang") == args.lang
+        and tr_cache.get("initial_prompt_hash", "") == initial_prompt_hash
+    )
+    if tr_hit:
+        tr = json.loads(tr_path.read_text(encoding="utf-8"))
+        log(f"cache hit: transcript.json ({len(tr)} segments, skip whisper)")
+        if tr_cache.get("detected_language"):
+            info["detected_language"] = tr_cache["detected_language"]
+            info["language_probability"] = tr_cache.get("language_probability")
+    else:
+        raw = to_raw(bundle["audio"], workdir)
+        lang = None if args.lang == "auto" else args.lang
+        tr, lang_info = transcribe(raw, workdir, model_name=args.model, model_dir=args.model_dir, lang=lang, device=args.device)
+        if lang_info.get("language"):
+            info["detected_language"] = lang_info["language"]
+            info["language_probability"] = lang_info["probability"]
+        cache_meta["transcript"] = {
+            "model": args.model,
+            "lang": args.lang,
+            "initial_prompt_hash": initial_prompt_hash,
+            "detected_language": lang_info.get("language") or "",
+            "language_probability": lang_info.get("probability"),
+        }
 
     dm = parse_danmaku(bundle["danmaku"])
     if dm:
@@ -1563,9 +2410,10 @@ def main(argv: list[str] | None = None) -> int:
             for row in dm:
                 fh.write(f"[{row['t']:6.1f}] {row['text']}\n")
 
+    ocr_meta: dict | None = None
     if args.lyrics:
         frame_info = None
-        ocr_rows: list[dict] = []
+        ocr_rows = []
         lyrics_info = lyrics_pipeline(
             bundle["video"],
             workdir,
@@ -1574,16 +2422,74 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         lyrics_info = None
-        frame_info = frames(
-            bundle["video"],
-            workdir,
-            count=args.frames,
-            max_gap=args.max_gap,
-            sheet_engine=args.sheet_engine,
+        frame_strategy = "uniform"
+        ocr_raw_path = workdir / "ocr_raw.json"
+        fr_cache = cache_meta.get("frames") or {}
+        cached_frame_info = _load_frame_info_from_cache(workdir) if not args.force else None
+        ocr_raw_cached = _load_ocr_raw(ocr_raw_path) if (not args.force and not args.no_ocr) else None
+        frames_params_match = (
+            fr_cache.get("frames") == args.frames
+            and float(fr_cache.get("max_gap", -1)) == float(args.max_gap)
+            and fr_cache.get("frame_strategy") == frame_strategy
+            and fr_cache.get("sheet_engine") == args.sheet_engine
         )
-        ocr_rows = [] if args.no_ocr else ocr_frames(frame_info)
+        if (
+            not args.force
+            and args.frames > 0
+            and not args.no_video
+            and frames_params_match
+            and cached_frame_info is not None
+            and (args.no_ocr or ocr_raw_cached is not None)
+        ):
+            frame_info = _load_frame_info_from_cache(workdir, ocr_raw=ocr_raw_cached)
+            if args.no_ocr:
+                log("cache hit: frames (skip frame extraction)")
+                ocr_rows = []
+            else:
+                log("cache hit: ocr_raw.json + frames (skip frame extraction and rapidocr)")
+                fts = [float(item[1]) for item in (ocr_raw_cached.get("timestamps") or []) if isinstance(item, list) and len(item) >= 2]
+                ocr_meta = _ocr_postprocess(
+                    ocr_raw_cached["rows"],
+                    total_frames=int(ocr_raw_cached.get("total_frames") or len(fts) or 1),
+                    mode="normal",
+                    frame_step=float(ocr_raw_cached.get("step") or (frame_info["step"] if frame_info else 15.0)),
+                    frame_timestamps=fts,
+                    transcript=tr,
+                    return_meta=True,
+                )
+                ocr_rows = ocr_meta["rows"]
+        else:
+            frame_info = frames(
+                bundle["video"],
+                workdir,
+                count=args.frames,
+                max_gap=args.max_gap,
+                sheet_engine=args.sheet_engine,
+            )
+            if args.no_ocr or not frame_info:
+                ocr_rows = []
+            else:
+                ocr_meta = ocr_frames(
+                    frame_info,
+                    mode="normal",
+                    workdir=workdir,
+                    frame_strategy=frame_strategy,
+                    transcript=tr,
+                    return_meta=True,
+                )
+                ocr_rows = ocr_meta["rows"]
+            if frame_info is not None:
+                cache_meta["frames"] = {
+                    "frames": args.frames,
+                    "max_gap": float(args.max_gap),
+                    "frame_strategy": frame_strategy,
+                    "sheet_engine": args.sheet_engine,
+                    "step": float(frame_info.get("step") or 0.0),
+                    "total_frames": len(frame_info.get("timestamps") or []),
+                }
 
-    ctx = build_context(info, tr, dm, frame_info, ocr_rows, workdir, lyrics_info=lyrics_info)
+    _save_cache_meta(workdir, cache_meta)
+    ctx = build_context(info, tr, dm, frame_info, ocr_rows, workdir, lyrics_info=lyrics_info, ocr_meta=ocr_meta)
 
     log(f"done -> {ctx}")
     print()
