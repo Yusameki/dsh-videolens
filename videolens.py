@@ -445,9 +445,14 @@ def _clean_prompt_text(text: str) -> str:
     return s
 
 
+_LOCAL_PLACEHOLDER_STEMS = {"video", "audio", "clip", "output", "out", "test", "sample", "movie", "record"}
+
+
 def _build_initial_prompt(info: dict, *, max_len: int = 140) -> str:
     """Build a compact Whisper initial_prompt (<=140 chars) from title + description."""
     title = _clean_prompt_text(str(info.get("title") or ""))
+    if info.get("extractor") == "local" and title.lower() in _LOCAL_PLACEHOLDER_STEMS:
+        title = ""
     desc_raw = str(info.get("description") or "")[:400]
     desc_lines = [
         _clean_prompt_text(ln)
@@ -466,6 +471,8 @@ def _build_initial_prompt(info: dict, *, max_len: int = 140) -> str:
             return
         tl = t.lower()
         if tl in seen_lower or tl in title_lower or tl in _COMMON_NON_PROPER_EN:
+            return
+        if re.search(r"\.(?:com|org|net|cn|io|tv)$", tl):
             return
         if _PROMO_LINE_RE.search(t):
             return
@@ -509,6 +516,8 @@ def _hash_prompt(prompt: str) -> str:
 def _build_hotwords(info: dict, *, max_terms: int = 12) -> str:
     """Extract concise space-separated proper nouns from title+description for Whisper hotwords."""
     title = _clean_prompt_text(str(info.get("title") or ""))
+    if info.get("extractor") == "local" and title.lower() in _LOCAL_PLACEHOLDER_STEMS:
+        title = ""
     desc_raw = str(info.get("description") or "")[:400]
     desc_clean = " ".join(
         _clean_prompt_text(ln)
@@ -531,13 +540,20 @@ def _build_hotwords(info: dict, *, max_terms: int = 12) -> str:
         seen.add(tl)
         terms.append(t)
 
-    # ASCII / tech proper nouns (CJK-boundary safe)
-    for m in re.finditer(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9._-]{1,23}(?![A-Za-z0-9])", combined):
-        _add(m.group(0))
-    # Bracketed phrases
+    # Collect bracketed phrases first so individual words inside them aren't duplicated
     for m in _BRACKET_PHRASE_RE.finditer(combined):
         _add(m.group(1))
-    # Short CJK brand tokens immediately before 启动器/整合包/工作台/模型/引擎
+    phrase_words: set[str] = set()
+    for term in terms:
+        for w in re.findall(r"[A-Za-z0-9._-]+", term.lower()):
+            phrase_words.add(w)
+    # ASCII / tech proper nouns (CJK-boundary safe), skipping words already covered by collected phrases
+    for m in re.finditer(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9._-]{1,23}(?![A-Za-z0-9])", combined):
+        tok = m.group(0)
+        if tok.lower() in phrase_words:
+            continue
+        _add(tok)
+    # Short CJK brand tokens immediately before 启动器/整合包/工作台/引擎/插件/模型
     for m in re.finditer(r"([\u4e00-\u9fff]{2,4})(?=启动器|整合包|工作台|引擎|插件|模型)", title):
         _add(m.group(1))
 
@@ -984,6 +1000,136 @@ def _build_sheets_pil(
     return grids
 
 
+def _detect_scene_timestamps(
+    video: Path,
+    *,
+    scene_threshold: float = 0.35,
+    timeout: int = 600,
+) -> list[float]:
+    """Run ffmpeg scene-change detection and return real pts_time values."""
+    vf = f"select='gt(scene,{scene_threshold})',showinfo"
+    cmd = [
+        "ffmpeg", "-hide_banner", "-i", str(video),
+        "-vf", vf, "-fps_mode", "vfr", "-f", "null", "-",
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        # Fallback for older ffmpeg without -fps_mode
+        cmd_legacy = [
+            "ffmpeg", "-hide_banner", "-i", str(video),
+            "-vf", vf, "-vsync", "vfr", "-f", "null", "-",
+        ]
+        proc = subprocess.run(
+            cmd_legacy,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg scene detection failed ({proc.returncode})")
+    pts = [float(m.group(1)) for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", proc.stderr or "")]
+    return sorted(set(round(t, 2) for t in pts if t >= 0.0))
+
+
+def _plan_hybrid_timestamps(
+    scene_pts: list[float],
+    duration: float,
+    *,
+    count: int,
+    max_gap: float,
+    min_scene_gap: float = 2.0,
+    hard_cap: int = 180,
+) -> list[float]:
+    """Merge scene-change timestamps with min-scene-gap suppression, cap, and uniform max-gap fill."""
+    dur = max(float(duration or 0.0), 0.0)
+    # 1. Suppress rapid-cut bursts closer than min_scene_gap
+    filtered: list[float] = []
+    for t in sorted(scene_pts):
+        if dur > 0 and t > dur - 0.1:
+            continue
+        if not filtered or (t - filtered[-1]) >= min_scene_gap:
+            filtered.append(t)
+
+    # 2. Cap raw scene frames before gap-filling so fast-cut MVs don't explode
+    if max_gap > 0 and dur > 0:
+        soft_cap = min(hard_cap, max(count * 2, int(math.ceil(dur / max_gap) * 1.5)))
+    else:
+        soft_cap = min(hard_cap, max(count * 2, 60))
+
+    if len(filtered) > soft_cap:
+        # Uniformly subsample preserving first & last
+        idxs = [round(i * (len(filtered) - 1) / (soft_cap - 1)) for i in range(soft_cap)]
+        filtered = [filtered[i] for i in sorted(set(idxs))]
+
+    # Always include t=0.0 anchor
+    anchors = sorted(set([0.0] + filtered))
+
+    # 3. Uniform gap-filling for any span > max_gap (including [last, duration])
+    eff_gap = max_gap if max_gap > 0 else (_calc_frame_step(dur, count, 0) if dur > 0 else 15.0)
+    filled: list[float] = [anchors[0]]
+    boundaries = anchors + ([dur] if dur > anchors[-1] + 0.5 else [])
+    for a, b in zip(boundaries, boundaries[1:]):
+        span = b - a
+        if span > eff_gap and eff_gap > 0:
+            n_insert = int(math.ceil(span / eff_gap)) - 1
+            step = span / (n_insert + 1)
+            for k in range(1, n_insert + 1):
+                filled.append(round(a + k * step, 2))
+        if b < dur - 0.1 or b in anchors:
+            filled.append(round(b, 2))
+
+    # 4. If static/short video still has fewer frames than target count, top up with uniform anchors
+    if dur > 0 and count > 1 and len(filled) < min(count, hard_cap):
+        u_step = _calc_frame_step(dur, count, max_gap)
+        t_cur = 0.0
+        while t_cur < dur - 0.1 and len(filled) < hard_cap:
+            if all(abs(t_cur - x) >= min(min_scene_gap, u_step * 0.5) for x in filled):
+                filled.append(round(t_cur, 2))
+            t_cur += u_step
+
+    result = sorted(set(round(t, 2) for t in filled if 0.0 <= t <= max(dur, 0.0)))
+    if len(result) > hard_cap:
+        idxs = [round(i * (len(result) - 1) / (hard_cap - 1)) for i in range(hard_cap)]
+        result = [result[i] for i in sorted(set(idxs))]
+    return result or [0.0]
+
+
+def _extract_frames_at_timestamps(
+    video: Path,
+    frame_dir: Path,
+    timestamps_sec: list[float],
+) -> tuple[list[Path], list[tuple[int, float, str]]]:
+    """Extract individual frames at exact timestamps using fast ffmpeg input seeking."""
+    frame_files: list[Path] = []
+    ts_tuples: list[tuple[int, float, str]] = []
+    for idx, t_sec in enumerate(timestamps_sec, start=1):
+        out_path = frame_dir / f"frame_{idx:04d}.png"
+        try:
+            run([
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{t_sec:.3f}",
+                "-i", str(video),
+                "-frames:v", "1",
+                str(out_path),
+            ], timeout=60)
+        except Exception as exc:
+            log(f"hybrid frame seek at {t_sec:.2f}s failed: {exc}")
+            continue
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            frame_files.append(out_path)
+            ts_tuples.append((len(frame_files), float(t_sec), _fmt_mmss(float(t_sec))))
+    return frame_files, ts_tuples
+
+
 def frames(
     video: Path | None,
     workdir: Path,
@@ -991,6 +1137,9 @@ def frames(
     count: int,
     max_gap: float = 15.0,
     sheet_engine: str = "pil",
+    frame_strategy: str = "uniform",
+    scene_threshold: float = 0.35,
+    min_scene_gap: float = 2.0,
 ) -> dict | None:
     if not video or not which("ffmpeg") or count <= 0:
         return None
@@ -1002,33 +1151,56 @@ def frames(
     except Exception:
         duration = 0.0
 
-    step = _calc_frame_step(duration, count, max_gap)
-    fps = f"1/{step}"
-
     # 先抽出单帧供 OCR 和统计实际帧数
     frame_dir = workdir / ".tmp" / "frames"
     frame_dir.mkdir(parents=True, exist_ok=True)
     for old in frame_dir.glob("frame_*.png"):
         old.unlink()
-    try:
-        run([
-            "ffmpeg", "-y", "-v", "error", "-i", str(video),
-            "-vf", f"fps={fps}",
-            str(frame_dir / "frame_%04d.png"),
-        ])
-    except Exception as exc:
-        log(f"frame extraction failed: {exc}")
-        return None
 
-    frame_files = sorted(frame_dir.glob("frame_*.png"))
-    if not frame_files:
-        return None
+    if frame_strategy == "hybrid":
+        if sheet_engine == "ffmpeg":
+            log("hybrid frame strategy requires PIL sheet for accurate non-uniform timestamps; switching sheet_engine to pil")
+            sheet_engine = "pil"
+        log(f"detecting scene changes (threshold={scene_threshold}, min_gap={min_scene_gap}s) ...")
+        try:
+            scene_pts = _detect_scene_timestamps(video, scene_threshold=scene_threshold)
+        except Exception as exc:
+            log(f"scene detection failed ({exc}); falling back to uniform sampling")
+            scene_pts = []
+        planned_ts = _plan_hybrid_timestamps(
+            scene_pts,
+            duration,
+            count=count,
+            max_gap=max_gap,
+            min_scene_gap=min_scene_gap,
+        )
+        log(f"hybrid frame plan: {len(scene_pts)} scene cuts -> {len(planned_ts)} frames (max_gap={max_gap}s)")
+        frame_files, timestamps = _extract_frames_at_timestamps(video, frame_dir, planned_ts)
+        if not frame_files:
+            return None
+        step = round(duration / max(len(frame_files), 1), 1) if duration > 0 else max_gap
+    else:
+        step = _calc_frame_step(duration, count, max_gap)
+        fps = f"1/{step}"
+        try:
+            run([
+                "ffmpeg", "-y", "-v", "error", "-i", str(video),
+                "-vf", f"fps={fps}",
+                str(frame_dir / "frame_%04d.png"),
+            ])
+        except Exception as exc:
+            log(f"frame extraction failed: {exc}")
+            return None
+
+        frame_files = sorted(frame_dir.glob("frame_*.png"))
+        if not frame_files:
+            return None
+        timestamps = [(i + 1, i * step, _fmt_mmss(i * step)) for i in range(len(frame_files))]
 
     layout = _plan_grid_layout(len(frame_files))
     cols, rows = layout["cols"], layout["rows"]
     tile_w, font_size = layout["tile_w"], layout["font_size"]
     sheets = layout["sheets"]
-    timestamps = [(i + 1, i * step, _fmt_mmss(i * step)) for i in range(len(frame_files))]
 
     # 在每格左下角烧上 mm:ss 时间戳并拼成 contact sheet（超过 120 格自动拆成 grid_1.png / grid_2.png）
     grids: list[Path] = []
@@ -2296,7 +2468,19 @@ def _build_glossary(
         # Skip overly long CJK sentences
         if _CJK_RE.search(t) and len(t) > 12:
             return
-        key = t.lower()
+        # Normalize dedup key: collapse spaces/underscores/hyphens so LiveCompact / LIVE_COMPACT / Live Compact merge
+        key = re.sub(r"[\s_-]+", "", t).lower()
+        # Fold common OCR I/l confusion on dotted tech names (e.g. Ilama.cpp -> llama.cpp) if lowercase 'l' variant exists
+        if key.startswith("i") and "." in key and ("l" + key[1:]) in cands:
+            key = "l" + key[1:]
+        elif key.startswith("l") and "." in key and ("i" + key[1:]) in cands:
+            old_ent = cands.pop("i" + key[1:])
+            ent = cands.setdefault(key, {"forms": {}, "from_meta": False, "frames": set(), "is_tech": False})
+            for fm, cnt in old_ent["forms"].items():
+                ent["forms"][fm] = ent["forms"].get(fm, 0) + cnt
+            ent["from_meta"] = ent["from_meta"] or old_ent["from_meta"]
+            ent["frames"].update(old_ent["frames"])
+            ent["is_tech"] = ent["is_tech"] or old_ent["is_tech"]
         ent = cands.get(key)
         if ent is None:
             ent = {"forms": {}, "from_meta": False, "frames": set(), "is_tech": False}
@@ -2374,7 +2558,7 @@ def _build_glossary(
         selected.append(form)
         if len(selected) >= max_items:
             break
-    selected_keys = {s.lower() for s in selected}
+    selected_keys = {re.sub(r"[\s_-]+", "", s).lower() for s in selected}
 
     # Lightweight non-destructive ASR typo alignment (CJK-boundary safe)
     tr_tokens: list[str] = []
@@ -2404,9 +2588,14 @@ def _build_glossary(
         hints: list[str] = []
         if tr_tokens and term.isascii() and len(term) >= 4:
             t_norm = re.sub(r"[\s._-]+", "", term).lower()
+            is_short_acronym = term.isupper() and len(t_norm) <= 4
             for cand in tr_tokens:
                 cl = cand.lower()
-                if cl in selected_keys or cl == term.lower():
+                c_key = re.sub(r"[\s_-]+", "", cand).lower()
+                if c_key in selected_keys or cl == term.lower():
+                    continue
+                # Exclude pure filename/extension suffixes (e.g. Python -> Python.exe)
+                if cl.startswith(term.lower() + "."):
                     continue
                 c_norm = re.sub(r"[\s._-]+", "", cand).lower()
                 if not c_norm or c_norm == t_norm:
@@ -2415,10 +2604,14 @@ def _build_glossary(
                     continue
                 ratio = SequenceMatcher(None, t_norm, c_norm).ratio()
                 same_head = t_norm[0] == c_norm[0]
-                if (same_head and ratio >= 0.70) or ratio >= 0.80:
-                    hints.append(cand)
-                    if len(hints) >= 3:
-                        break
+                if is_short_acronym:
+                    if not (same_head and ratio >= 0.85):
+                        continue
+                elif not ((same_head and ratio >= 0.70) or ratio >= 0.80):
+                    continue
+                hints.append(cand)
+                if len(hints) >= 3:
+                    break
         if hints:
             lines.append(f"- {term}（口播疑似识别为：{'、'.join(hints)}）")
         else:
@@ -2762,6 +2955,12 @@ def main(argv: list[str] | None = None) -> int:
                          "use 0 to OCR every frame (static-background MVs)")
     ap.add_argument("--sheet-engine", default="pil", choices=["pil", "ffmpeg"],
                     help="contact sheet rendering engine (default: pil)")
+    ap.add_argument("--frame-strategy", default="uniform", choices=["uniform", "hybrid"],
+                    help="frame sampling strategy: uniform (default) or hybrid (scene-change + max-gap fill)")
+    ap.add_argument("--scene-threshold", type=float, default=0.35,
+                    help="ffmpeg scene-change threshold for --frame-strategy hybrid (default: 0.35)")
+    ap.add_argument("--min-scene-gap", type=float, default=2.0,
+                    help="minimum seconds between scene-change frames in hybrid mode (default: 2.0)")
     ap.add_argument("--force", action="store_true",
                     help="ignore cached artifacts and force a full pipeline rerun")
     ap.add_argument("--rebuild", action="store_true",
@@ -2946,16 +3145,24 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         lyrics_info = None
-        frame_strategy = "uniform"
+        frame_strategy = args.frame_strategy
         ocr_raw_path = workdir / "ocr_raw.json"
         fr_cache = cache_meta.get("frames") or {}
         cached_frame_info = _load_frame_info_from_cache(workdir) if not args.force else None
         ocr_raw_cached = _load_ocr_raw(ocr_raw_path) if (not args.force and not args.no_ocr) else None
+        effective_sheet_engine = "pil" if frame_strategy == "hybrid" else args.sheet_engine
         frames_params_match = (
             fr_cache.get("frames") == args.frames
             and float(fr_cache.get("max_gap", -1)) == float(args.max_gap)
             and fr_cache.get("frame_strategy") == frame_strategy
-            and fr_cache.get("sheet_engine") == args.sheet_engine
+            and fr_cache.get("sheet_engine") == effective_sheet_engine
+            and (
+                frame_strategy != "hybrid"
+                or (
+                    float(fr_cache.get("scene_threshold", -1)) == float(args.scene_threshold)
+                    and float(fr_cache.get("min_scene_gap", -1)) == float(args.min_scene_gap)
+                )
+            )
         )
         if (
             not args.force
@@ -2989,6 +3196,9 @@ def main(argv: list[str] | None = None) -> int:
                 count=args.frames,
                 max_gap=args.max_gap,
                 sheet_engine=args.sheet_engine,
+                frame_strategy=frame_strategy,
+                scene_threshold=args.scene_threshold,
+                min_scene_gap=args.min_scene_gap,
             )
             if args.no_ocr or not frame_info:
                 ocr_rows = []
@@ -3007,7 +3217,9 @@ def main(argv: list[str] | None = None) -> int:
                     "frames": args.frames,
                     "max_gap": float(args.max_gap),
                     "frame_strategy": frame_strategy,
-                    "sheet_engine": args.sheet_engine,
+                    "scene_threshold": float(args.scene_threshold),
+                    "min_scene_gap": float(args.min_scene_gap),
+                    "sheet_engine": effective_sheet_engine,
                     "step": float(frame_info.get("step") or 0.0),
                     "total_frames": len(frame_info.get("timestamps") or []),
                 }

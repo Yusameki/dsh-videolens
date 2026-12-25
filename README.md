@@ -71,13 +71,15 @@ python videolens.py "URL" --no-video
 
 ```
 out/<id>/
-├── context.md        ← 模型读这个（元信息 + 口播 + 画面文字 + 弹幕 + 画面说明）
-├── transcript.json   ← 结构化分段（含 confidence / low_confidence），方便二次处理
-├── transcript.md     ← 带时间轴的人读版
-├── danmaku.txt       ← 弹幕，按时间排序
-├── frames.md         ← 抽帧格子与时间戳索引
-├── grid.png          ← 整条片子的抽帧总览图（每格左下角带 mm:ss 时间戳）
-└── meta.json         ← yt-dlp 原始元数据
+├── context.md          ← 模型读这个（元信息 + 速览 + 术语对照 + 口播 + 画面文字 + 弹幕 + 画面说明）
+├── transcript.json     ← 结构化分段（含 confidence / low_confidence），方便二次处理
+├── transcript.md       ← 带时间轴的人读版
+├── danmaku.txt         ← 弹幕，按时间排序
+├── frames.md           ← 抽帧格子与时间戳索引
+├── grid.png            ← 整条片子的抽帧总览图（每格左下角带 mm:ss 时间戳）
+├── ocr_raw.json        ← 常规模式全量原始 OCR（含坐标/置信度/时间戳，供离线重建与评测）
+├── cache_meta.json     ← 分阶段缓存与参数指纹
+└── meta.json           ← yt-dlp 原始元数据
 ```
 
 ## 参数
@@ -96,6 +98,21 @@ out/<id>/
 | `--lyrics` | 关 | 歌词模式：2fps 密抽帧 + 帧间差分筛 + OCR，产出 `lyrics.txt` / `lyrics_sheet_N.png` / `lyrics_index.md` |
 | `--lyrics-diff` | `0.015` | 差分阈值（0~1）。0 = 不筛、每帧都 OCR |
 | `--sheet-engine` | `pil` | 拼图引擎。`pil` 能烧真实时间戳，`ffmpeg` 更快但只能按帧序号打码 |
+| `--frame-strategy` | `uniform` | 抽帧策略：`uniform`（均匀抽帧）或 `hybrid`（场景切换 + `--max-gap` 均匀补齐，自动切 PIL 拼图） |
+| `--scene-threshold` | `0.35` | `--frame-strategy hybrid` 的 ffmpeg 场景切换阈值 |
+| `--min-scene-gap` | `2.0` | `hybrid` 模式下相邻场景切换帧的最小间隔（秒），防止快剪爆格 |
+| `--no-initial-prompt` | 关 | 关闭根据标题/简介自动构造的 Whisper `initial_prompt` 与 `hotwords` |
+| `--initial-prompt` | 无 | 手动覆写 Whisper `initial_prompt` 文本 |
+| `--force` | 关 | 忽略 `cache_meta.json` 与已有缓存产物，强制全链路重跑 |
+| `--rebuild` | 关 | 离线重建模式：直接读取已有目录中的 `meta.json`/`transcript.json`/`danmaku*.xml`/`ocr_raw.json`，不联网、不跑 Whisper/OCR，仅重跑后处理并重写 `context.md` |
+
+## v4 新增能力（压缩、缓存、速览与混合抽帧）
+
+- **分阶段缓存与离线重建**：默认按 `cache_meta.json` 复用已有音视频、转录与 `ocr_raw.json`（`--lyrics` 落盘 `ocr_raw_lyrics.json`），二次重跑秒级完成；调完后处理规则可用 `python videolens.py out/<id> --rebuild` 无损重建 `context.md`。
+- **常规模式 `画面文字` 压缩**：按行聚簇拼接 + 自适应跨帧合并（输出 `[mm:ss-mm:ss]` 时间跨度）+ 常驻 UI 折叠 + 底边短时口播重合硬字幕折叠（保护具体数值与专名）+ 同行多列 `|` 紧凑排版，末尾附按置信度升序排列的 `### 待核对 / low-confidence OCR` 清单。
+- **专名增强与纯规则速览**：自动从标题/简介提取短 `initial_prompt` 与 `hotwords` 提升 Whisper 专名命中率；在 `context.md` 头部追加纯规则 `## 速览 / overview`（≤35 行，优先使用章节目录）与非破坏性 `## 术语对照 / glossary`（绝不篡改 `transcript.json` 原文）。
+- **混合抽帧（`--frame-strategy hybrid`）**：先用 ffmpeg `select='gt(scene,...)'` 捕获真实 `pts_time` 场景切换帧，再按 `--min-scene-gap` 防爆格并沿 `--max-gap` 均匀补齐静态长段，强制走 PIL 拼图保证时间戳对齐。
+- **离线质量评测**：仓库提供 `tools/eval_context.py`，支持单样本诊断、前后基线对比（含 `--must-keep` 核对清单，仅在 `## 画面文字` 节内检查保留率）以及批量目录扫描。
 
 ## `--lyrics` 模式
 
