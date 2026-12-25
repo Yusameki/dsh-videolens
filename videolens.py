@@ -140,6 +140,7 @@ def _info_from_meta(meta: dict, fallback_url: str) -> dict:
         "webpage_url": meta.get("webpage_url") or fallback_url,
         "id": meta.get("id") or "",
         "extractor": meta.get("extractor_key") or "",
+        "chapters": meta.get("chapters") or [],
     }
 
 
@@ -425,6 +426,124 @@ def maybe_to_simplified(text: str, lang: str | None, cc=None) -> str:
     return cc.convert(text)
 
 
+_PROMO_LINE_RE = re.compile(
+    r"(?:一键三连|点赞|投币|收藏|转发|关注|QQ群|微信群|公众号|商务合作|下载链接|网盘|粉丝群|加群|交流群|联系方式|充电|赞赏|求三连|三连支持)",
+    flags=re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://\S+", flags=re.IGNORECASE)
+_TIMESTAMP_INLINE_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b")
+_BRACKET_PHRASE_RE = re.compile(r"[《「【\[]([^》」】\]]{2,20})[》」】\]]")
+_EMOJI_STRIP_RE = re.compile(r"[\U00010000-\U0010ffff]+", flags=re.UNICODE)
+
+
+def _clean_prompt_text(text: str) -> str:
+    s = _URL_RE.sub(" ", text)
+    s = _TIMESTAMP_INLINE_RE.sub(" ", s)
+    s = _EMOJI_STRIP_RE.sub("", s)
+    s = re.sub(r"[!！?？~～·•=*#_]{2,}", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _build_initial_prompt(info: dict, *, max_len: int = 140) -> str:
+    """Build a compact Whisper initial_prompt (<=140 chars) from title + description."""
+    title = _clean_prompt_text(str(info.get("title") or ""))
+    desc_raw = str(info.get("description") or "")[:400]
+    desc_lines = [
+        _clean_prompt_text(ln)
+        for ln in desc_raw.splitlines()
+        if ln.strip() and not _PROMO_LINE_RE.search(ln)
+    ]
+    desc_clean = " ".join(ln for ln in desc_lines if ln)
+
+    extras: list[str] = []
+    seen_lower: set[str] = set()
+    title_lower = title.lower()
+
+    def _add_extra(tok: str) -> None:
+        t = tok.strip(" \t\r\n.,;:!?()[]{}'\"/\\")
+        if len(t) < 2 or len(t) > 24:
+            return
+        tl = t.lower()
+        if tl in seen_lower or tl in title_lower or tl in _COMMON_NON_PROPER_EN:
+            return
+        if _PROMO_LINE_RE.search(t):
+            return
+        seen_lower.add(tl)
+        extras.append(t)
+
+    # Extract technical/English proper nouns from description
+    for m in _TECH_PROPER_RE.finditer(desc_clean):
+        _add_extra(m.group(0))
+    # Extract bracketed key phrases from description
+    for m in _BRACKET_PHRASE_RE.finditer(desc_clean):
+        _add_extra(m.group(1))
+
+    if not title and not extras:
+        return ""
+
+    parts: list[str] = []
+    if title:
+        parts.append(title)
+    if extras:
+        parts.append("关键词：" + "、".join(extras))
+    prompt = "。".join(parts) if len(parts) > 1 else parts[0]
+
+    if len(prompt) <= max_len:
+        return prompt
+    # Truncate cleanly at punctuation/space boundary
+    cut = prompt[:max_len]
+    for sep in ("、", "。", "，", " ", "/"):
+        idx = cut.rfind(sep)
+        if idx >= int(max_len * 0.65):
+            return cut[:idx].rstrip("、。， /")
+    return cut.rstrip("、。， /")
+
+
+def _hash_prompt(prompt: str) -> str:
+    if not prompt:
+        return ""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+
+
+def _build_hotwords(info: dict, *, max_terms: int = 12) -> str:
+    """Extract concise space-separated proper nouns from title+description for Whisper hotwords."""
+    title = _clean_prompt_text(str(info.get("title") or ""))
+    desc_raw = str(info.get("description") or "")[:400]
+    desc_clean = " ".join(
+        _clean_prompt_text(ln)
+        for ln in desc_raw.splitlines()
+        if ln.strip() and not _PROMO_LINE_RE.search(ln)
+    )
+    combined = f"{title}\n{desc_clean}"
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        t = tok.strip(" \t\r\n.,;:!?()[]{}'\"/\\|·•")
+        if len(t) < 2 or len(t) > 24:
+            return
+        tl = t.lower()
+        if tl in seen or tl in _COMMON_NON_PROPER_EN or tl in _GLOSSARY_STOPWORDS:
+            return
+        if re.search(r"\.(?:com|org|net|cn|io|tv)$", tl):
+            return
+        seen.add(tl)
+        terms.append(t)
+
+    # ASCII / tech proper nouns (CJK-boundary safe)
+    for m in re.finditer(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9._-]{1,23}(?![A-Za-z0-9])", combined):
+        _add(m.group(0))
+    # Bracketed phrases
+    for m in _BRACKET_PHRASE_RE.finditer(combined):
+        _add(m.group(1))
+    # Short CJK brand tokens immediately before 启动器/整合包/工作台/模型/引擎
+    for m in re.finditer(r"([\u4e00-\u9fff]{2,4})(?=启动器|整合包|工作台|引擎|插件|模型)", title):
+        _add(m.group(1))
+
+    return " ".join(terms[:max_terms])
+
+
 def transcribe(
     raw: Path,
     outdir: Path,
@@ -433,6 +552,8 @@ def transcribe(
     model_dir: str | None,
     lang: str | None,
     device: str = "auto",
+    initial_prompt: str | None = None,
+    hotwords: str | None = None,
 ) -> tuple[list[dict], dict]:
     try:
         import numpy as np
@@ -460,14 +581,22 @@ def transcribe(
 
     samples = np.fromfile(raw, dtype=np.int16).astype(np.float32) / 32768.0
     log(f"transcribing {len(samples) / SAMPLE_RATE:.1f}s of audio ...")
-    segments, info = model.transcribe(
-        samples,
-        language=lang,
-        vad_filter=True,
-        beam_size=5,
-        condition_on_previous_text=False,
-        word_timestamps=True,
-    )
+    transcribe_kwargs: dict = {
+        "language": lang,
+        "vad_filter": True,
+        "beam_size": 5,
+        "condition_on_previous_text": False,
+        "word_timestamps": True,
+    }
+    if initial_prompt and initial_prompt.strip():
+        clean_p = initial_prompt.strip()
+        transcribe_kwargs["initial_prompt"] = clean_p
+        log(f"whisper initial_prompt ({len(clean_p)} chars): {clean_p[:80]}{'...' if len(clean_p) > 80 else ''}")
+    if hotwords and hotwords.strip():
+        clean_hw = hotwords.strip()
+        transcribe_kwargs["hotwords"] = clean_hw
+        log(f"whisper hotwords: {clean_hw}")
+    segments, info = model.transcribe(samples, **transcribe_kwargs)
 
     detected_lang = (getattr(info, "language", None) or lang or "").strip()
     detected_prob = round(float(getattr(info, "language_probability", 0.0) or 0.0), 2)
@@ -1144,7 +1273,7 @@ _DATA_SIGNAL_RE = re.compile(
     r"|\b\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?\b"
     r"|\b\d+(?:\.\d+)?\s*[xX×倍]\b"
     r"|\bvs\.?\b"
-    r"|\d+(?:\.\d+)?\s*(?:GB|MB|KB|TB|ms|fps|Hz|kHz|MHz|GHz|tok/s|tokens?/s|元|美元|万|亿|个百分点|个点)\b"
+    r"|\d+(?:\.\d+)?\s*(?:GB|MB|KB|TB|ms|fps|Hz|kHz|MHz|GHz|tok/s|tokens?/s|元|美元|万|亿|个百分点|个点|次)\b"
     r"|[¥$]\s*\d+(?:\.\d+)?"
     r")",
     flags=re.IGNORECASE,
@@ -1531,13 +1660,15 @@ def _fold_transcript_subtitles(
     rows: list[dict],
     transcript: list[dict] | None,
     *,
-    pad: float = 5.0,
+    pad: float = 2.5,
 ) -> tuple[list[dict], int]:
-    """Fold hard-coded on-screen subtitles that duplicate transcript in [t-pad, last_t+pad].
+    """Fold bottom-region, short-lived hard-coded subtitles that duplicate transcript in [t-pad, last_t+pad].
 
-    Hard protection rules (never fold if any holds):
-      1. Contains concrete numeric data / comparison / metrics / units.
-      2. Contains path, CLI flag, filename, or English/tech proper noun not present verbatim in transcript window.
+    Guards against folding PPT body labels / persistent diagrams:
+      - Must sit in the bottom subtitle band: y + h/2 >= frame_h * 0.68
+      - Must be transient: last_t - t <= 2.0s
+      - Must not carry concrete numeric data/comparisons/metrics/units
+      - Must not carry paths/flags/tech proper nouns missing verbatim from transcript window
     """
     if not rows or not transcript:
         return rows, 0
@@ -1547,6 +1678,13 @@ def _fold_transcript_subtitles(
     kept: list[dict] = []
     folded_count = 0
     for r in rows:
+        fh = float(r.get("frame_h") or 0.0)
+        cy = float(r.get("y", 0.0)) + float(r.get("h", 0.0)) / 2.0
+        span = float(r.get("last_t", r["t"])) - float(r["t"])
+        if (fh > 0 and cy < fh * 0.68) or span > 2.0:
+            kept.append(r)
+            continue
+
         text = r["text"].strip()
         t0 = float(r["t"]) - pad
         t1 = float(r.get("last_t", r["t"])) + pad
@@ -1781,7 +1919,8 @@ def _ocr_postprocess(
     after_ui, folded_ui = _fold_static_ui(merged, total_frames=total_frames)
     after_subs, folded_subs = _fold_transcript_subtitles(after_ui, transcript)
 
-    # Collect review items before row-packing so individual low-conf/short fragments stay accurate
+    # Collect review items before row-packing so individual low-conf/short fragments stay accurate.
+    # Short words (<=2 chars) only enter review when score < 0.85; sort by score ascending.
     review_items: list[dict] = []
     for r in after_subs:
         sc = float(r.get("score", 1.0))
@@ -1789,7 +1928,7 @@ def _ocr_postprocess(
         reasons: list[str] = []
         if sc < 0.75:
             reasons.append("低置信")
-        if len(txt) <= 2:
+        if len(txt) <= 2 and sc < 0.85:
             reasons.append("短词")
         if reasons:
             review_items.append({
@@ -1799,6 +1938,7 @@ def _ocr_postprocess(
                 "score": round(sc, 3),
                 "reason": "/".join(reasons),
             })
+    review_items.sort(key=lambda item: (item["score"], item["ts"]))
 
     final_rows = _pack_same_row_normal(after_subs)
     low_conf_count = sum(1 for r in final_rows if float(r.get("score", 1.0)) < 0.75)
@@ -1811,6 +1951,7 @@ def _ocr_postprocess(
     if return_meta:
         return {
             "rows": final_rows,
+            "raw_rows": all_rows,
             "raw_count": total,
             "folded_ui": folded_ui,
             "folded_subtitles": folded_subs,
@@ -2075,6 +2216,355 @@ def lyrics_pipeline(
 
 # ---------------------------------------------------------------- digest
 
+_GLOSSARY_STOPWORDS = {
+    "点击", "打开", "下载", "设置", "视频", "确定", "启动", "全部", "运行", "操作",
+    "返回", "关闭", "保存", "取消", "搜索", "默认", "本机", "在线", "支持", "使用",
+    "查看", "模式", "管理", "配置", "环境", "文件", "版本", "工具", "系统", "插件",
+    "应用", "模型", "节点", "目录", "内容", "信息", "功能", "界面", "任务", "状态",
+    "一键", "自动", "安装", "更新", "修复", "简介", "来源", "作者", "时长", "整合包",
+    "http", "https", "www", "com", "cn", "org", "net", "io", "pan", "quark",
+    "bilibili", "youtube", "youtu", "github", "master", "main", "default", "local",
+    "online", "offline", "open", "close", "start", "stop", "save", "load", "edit",
+    "view", "help", "info", "list", "auto", "mode", "error", "warning", "true",
+    "false", "none", "null", "test", "demo", "file", "files", "path", "scripts",
+    "python.exe", "windows", "linux", "macos", "apple", "silicon", "nvidia", "intel",
+    "amd", "cpu", "gpu", "ram", "vram", "ssd", "hdd", "gb", "mb", "kb", "tb", "gib",
+    "mib", "ms", "fps", "hz", "khz", "mhz", "ghz", "vs", "ai", "ui", "os", "id",
+    "ctrl", "alt", "shift", "enter", "esc", "tab", "face", "stable", "harness",
+    "loop", "live", "compact", "context", "agent", "token", "billion", "dense",
+    "workflow", "va", "sd", "ds", "web", "app", "apps", "tag", "git", "pip",
+}
+_GLOSSARY_TECH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)+"
+    r"|[A-Z][a-z]+[A-Z][A-Za-z0-9]*"
+    r"|[A-Z]{2,}[0-9A-Za-z]*"
+    r"|[A-Z][a-z]{3,}"
+    r")(?![A-Za-z0-9])"
+)
+_GLOSSARY_COMPOUND_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9]*(?:\s+[A-Z][A-Za-z0-9]*){1,2})(?![A-Za-z0-9])"
+)
+_ACT_TITLE_RE = re.compile(
+    r"^(?:"
+    r"0\d(?:\s|[\u4e00-\u9fff.、:：/／·\-])"
+    r"|[1-9][\s.、:：/／·\-]\s*[\u4e00-\u9fffA-Za-z]"
+    r"|Part\s*\d+"
+    r"|第[一二三四五六七八九十\d]+[章节幕步点]"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_valid_glossary_term(term: str) -> bool:
+    t = term.strip(" \t\r\n.,;:!?()[]{}'\"/\\|·•")
+    if len(t) < 2 or len(t) > 28:
+        return False
+    tl = t.lower()
+    if tl in _GLOSSARY_STOPWORDS or tl in _COMMON_NON_PROPER_EN:
+        return False
+    if re.fullmatch(r"[\d.\-_/%\s]+", t):
+        return False
+    if re.fullmatch(r"v\d+(?:\.\d+)*", tl):
+        return False
+    if re.search(r"^\d+(?:gb|mb|kb|tb|gib|ms|fps|px)$", tl):
+        return False
+    if t.startswith("http") or "://" in t:
+        return False
+    if re.search(r"\.(?:com|org|net|cn|io|tv|gov|edu)$", tl):
+        return False
+    if _PROMO_LINE_RE.search(t):
+        return False
+    return True
+
+
+def _build_glossary(
+    info: dict,
+    ocr_raw_rows: list[dict] | None,
+    tr: list[dict] | None,
+    *,
+    max_items: int = 20,
+) -> list[str]:
+    """Extract non-destructive glossary terms from title/description + high-conf OCR, with optional ASR typo hints."""
+    # key (lower) -> {"forms": Counter, "from_meta": bool, "frames": set, "is_tech": bool}
+    cands: dict[str, dict] = {}
+
+    def _add_cand(raw_term: str, *, from_meta: bool, frame_t: float | None = None, is_tech: bool = False) -> None:
+        t = raw_term.strip(" \t\r\n.,;:!?()[]{}'\"/\\|·•")
+        if not _is_valid_glossary_term(t):
+            return
+        # Skip overly long CJK sentences
+        if _CJK_RE.search(t) and len(t) > 12:
+            return
+        key = t.lower()
+        ent = cands.get(key)
+        if ent is None:
+            ent = {"forms": {}, "from_meta": False, "frames": set(), "is_tech": False}
+            cands[key] = ent
+        ent["forms"][t] = ent["forms"].get(t, 0) + (3 if from_meta else 1)
+        if from_meta:
+            ent["from_meta"] = True
+        if frame_t is not None:
+            ent["frames"].add(frame_t)
+        if is_tech:
+            ent["is_tech"] = True
+
+    meta_text = _clean_prompt_text(str(info.get("title") or "")) + "\n" + _clean_prompt_text(str(info.get("description") or "")[:600])
+    for m in _GLOSSARY_COMPOUND_RE.finditer(meta_text):
+        _add_cand(m.group(1), from_meta=True, is_tech=True)
+    for m in _GLOSSARY_TECH_TOKEN_RE.finditer(meta_text):
+        _add_cand(m.group(0), from_meta=True, is_tech=True)
+    for m in _BRACKET_PHRASE_RE.finditer(meta_text):
+        _add_cand(m.group(1), from_meta=True, is_tech=False)
+
+    # Extract high-confidence OCR terms (score >= 0.90; dotted tech terms allowed at >= 0.85)
+    for r in (ocr_raw_rows or []):
+        sc = float(r.get("score", 0.0))
+        if sc < 0.85:
+            continue
+        txt = str(r.get("text") or "").translate(_FULLWIDTH_TRANS)
+        t_val = float(r.get("t", 0.0))
+        if sc >= 0.90:
+            for m in _GLOSSARY_COMPOUND_RE.finditer(txt):
+                _add_cand(m.group(1), from_meta=False, frame_t=t_val, is_tech=True)
+        for m in _GLOSSARY_TECH_TOKEN_RE.finditer(txt):
+            tok = m.group(0)
+            is_dotted = "." in tok and not re.search(r"\.(?:png|jpg|mp4|txt|exe)$", tok, re.I)
+            if sc < 0.90 and not is_dotted:
+                continue
+            # Filter obvious OCR gibberish (mixed weird digits inside short word)
+            if re.search(r"[A-Za-z][01][A-Za-z]", tok) and not re.search(r"(?:3D|2D|4K|1080|v\d)", tok, re.I):
+                continue
+            _add_cand(tok, from_meta=False, frame_t=t_val, is_tech=True)
+
+    # Keep candidates that come from meta OR appear in >= 2 distinct frames OR are clear dotted/camelCase tech terms
+    filtered: list[tuple[tuple, str, dict]] = []
+    for key, ent in cands.items():
+        # Pick canonical display form
+        best_form = sorted(ent["forms"].items(), key=lambda kv: (-kv[1], -sum(c.isupper() for c in kv[0]), kv[0]))[0][0]
+        frame_cnt = len(ent["frames"])
+        is_strong_tech = bool(re.search(r"[._-]|[a-z][A-Z]", best_form)) and len(best_form) >= 4
+        if not (ent["from_meta"] or frame_cnt >= 2 or is_strong_tech):
+            continue
+        # Drop single-frame all-lowercase or plain capitalized generic words not in meta
+        if not ent["from_meta"] and frame_cnt < 2 and not is_strong_tech:
+            continue
+        rank = (
+            1 if ent["from_meta"] else 0,
+            min(frame_cnt, 10),
+            1 if is_strong_tech else 0,
+            len(best_form),
+        )
+        filtered.append((rank, best_form, ent))
+
+    if not filtered:
+        return []
+
+    filtered.sort(key=lambda x: (-x[0][0], -x[0][1], -x[0][2], -x[0][3], x[1].lower()))
+    # Prefer intact compound phrases (e.g., "Live Compact", "Penro Loop") over their split single-word fragments
+    compound_parts: set[str] = set()
+    for _, form, _ in filtered:
+        if " " in form:
+            for part in form.split():
+                compound_parts.add(part.lower())
+    selected: list[str] = []
+    for _, form, ent in filtered:
+        if " " not in form and form.lower() in compound_parts and not re.search(r"[._-]|[a-z][A-Z]", form):
+            continue
+        selected.append(form)
+        if len(selected) >= max_items:
+            break
+    selected_keys = {s.lower() for s in selected}
+
+    # Lightweight non-destructive ASR typo alignment (CJK-boundary safe)
+    tr_tokens: list[str] = []
+    if tr:
+        tr_seen: set[str] = set()
+        ascii_word_re = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9._-]{2,24}(?![A-Za-z0-9])")
+        ascii_pair_re = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,12})\s+([A-Za-z]{2,8})(?![A-Za-z0-9])")
+        for seg in tr:
+            st = str(seg.get("text") or "")
+            for m in ascii_word_re.finditer(st):
+                w = m.group(0)
+                wl = w.lower()
+                if wl not in tr_seen:
+                    tr_seen.add(wl)
+                    tr_tokens.append(w)
+            for m in ascii_pair_re.finditer(st):
+                pair = f"{m.group(1)} {m.group(2)}"
+                pl = pair.lower()
+                if pl not in tr_seen:
+                    tr_seen.add(pl)
+                    tr_tokens.append(pair)
+
+    from difflib import SequenceMatcher
+
+    lines: list[str] = ["## 术语对照 / glossary\n"]
+    for term in selected:
+        hints: list[str] = []
+        if tr_tokens and term.isascii() and len(term) >= 4:
+            t_norm = re.sub(r"[\s._-]+", "", term).lower()
+            for cand in tr_tokens:
+                cl = cand.lower()
+                if cl in selected_keys or cl == term.lower():
+                    continue
+                c_norm = re.sub(r"[\s._-]+", "", cand).lower()
+                if not c_norm or c_norm == t_norm:
+                    continue
+                if abs(len(c_norm) - len(t_norm)) > max(3, len(t_norm) // 2):
+                    continue
+                ratio = SequenceMatcher(None, t_norm, c_norm).ratio()
+                same_head = t_norm[0] == c_norm[0]
+                if (same_head and ratio >= 0.70) or ratio >= 0.80:
+                    hints.append(cand)
+                    if len(hints) >= 3:
+                        break
+        if hints:
+            lines.append(f"- {term}（口播疑似识别为：{'、'.join(hints)}）")
+        else:
+            lines.append(f"- {term}")
+    lines.append("")
+    return lines
+
+
+def _build_overview(
+    info: dict,
+    ocr_raw_rows: list[dict] | None,
+    ocr_rows: list[dict] | None,
+    dm_windows: list[dict] | None,
+    *,
+    max_lines: int = 35,
+) -> list[str]:
+    """Build a pure-rule overview section strictly bounded to <= max_lines."""
+    blocks: list[tuple[str, list[str]]] = []
+
+    # 1. Chapters from meta.json (priority 1)
+    chapters = info.get("chapters") or []
+    ch_items: list[str] = []
+    if isinstance(chapters, list) and chapters:
+        for ch in chapters:
+            if not isinstance(ch, dict):
+                continue
+            title = str(ch.get("title") or "").strip()
+            start = ch.get("start_time")
+            if title and start is not None:
+                ch_items.append(f"- [{_fmt_mmss(float(start))}] {title}")
+    if ch_items:
+        blocks.append(("### 章节目录 / chapters", ch_items[:15]))
+    else:
+        # 2. Act / section titles from OCR when chapters is empty
+        act_items: list[str] = []
+        seen_act: set[str] = set()
+        raw_list = ocr_raw_rows or []
+        hs = sorted(float(r.get("h", 0.0)) for r in raw_list if float(r.get("h", 0.0)) > 0)
+        med_h = hs[len(hs) // 2] if hs else 20.0
+        fh = float(raw_list[0].get("frame_h") or 720) if raw_list else 720.0
+
+        # Scan compressed ocr_rows first (already joined & merged), skip low-confidence (< 0.75)
+        scan_rows = list(ocr_rows or [])
+        for r in scan_rows:
+            if float(r.get("score", 1.0)) < 0.75:
+                continue
+            txt = str(r.get("text") or "").strip()
+            if " | " in txt:
+                # Check first segment if packed
+                txt = txt.split(" | ", 1)[0].strip()
+            if len(txt) < 3 or len(txt) > 36:
+                continue
+            is_numbered = bool(_ACT_TITLE_RE.match(txt))
+            h_val = float(r.get("h", 0.0))
+            y_val = float(r.get("y", 0.0))
+            is_big_title = (
+                h_val >= med_h * 1.45
+                and y_val < fh * 0.65
+                and float(r.get("score", 1.0)) >= 0.85
+                and 4 <= len(txt) <= 24
+                and not _has_data_signal(txt)
+                and not re.fullmatch(r"[\d.\s%/+-]+", txt)
+            )
+            if not (is_numbered or is_big_title):
+                continue
+            norm_k = _norm_ocr_for_sim(txt)
+            if norm_k in seen_act:
+                continue
+            seen_act.add(norm_k)
+            act_items.append(f"- [{r['ts']}] {txt}")
+            if len(act_items) >= 12:
+                break
+        if act_items:
+            blocks.append(("### 画面幕标题 / visual outline", act_items))
+
+    # 3. Danmaku spikes (top 3-5)
+    if dm_windows:
+        ranked_w = sorted(
+            dm_windows,
+            key=lambda w: sum(int(it.get("count", 1)) for it in (w.get("items") or [])),
+            reverse=True,
+        )[:5]
+        ranked_w.sort(key=lambda w: float(w.get("start", 0.0)))
+        spike_items: list[str] = []
+        for w in ranked_w:
+            top_terms = [f"「{it['text']}」×{it['count']}" for it in (w.get("items") or [])[:3]]
+            if top_terms:
+                spike_items.append(
+                    f"- [{_fmt_mmss(w['start'])}-{_fmt_mmss(w['end'])}] {' / '.join(top_terms)}"
+                )
+        if spike_items:
+            blocks.append(("### 观众热议峰值 / danmaku spikes", spike_items))
+
+    # 4. Key data / comparison snapshots (up to 8, deduplicating near-identical lines)
+    from difflib import SequenceMatcher
+    data_items: list[str] = []
+    seen_data_norms: list[str] = []
+    for r in (ocr_rows or []):
+        if float(r.get("score", 1.0)) < 0.75:
+            continue
+        txt = str(r.get("text") or "").strip()
+        if not _has_data_signal(txt):
+            continue
+        # Prioritize rich comparison/metric lines (%, VS, a/b, currency/units)
+        if not re.search(r"(?:%|\bvs\.?\b|\d+\s*/\s*\d+|\d+(?:\.\d+)?\s*(?:GB|MB|ms|fps|美元|元|个百分点|个点))", txt, re.I):
+            continue
+        norm_k = _norm_ocr_for_sim(txt)
+        if any(norm_k == prev or SequenceMatcher(None, norm_k, prev).ratio() >= 0.78 for prev in seen_data_norms):
+            continue
+        seen_data_norms.append(norm_k)
+        short_txt = txt if len(txt) <= 100 else (txt[:97] + "...")
+        data_items.append(f"- [{r['ts']}] {short_txt}")
+        if len(data_items) >= 8:
+            break
+    if data_items:
+        blocks.append(("### 关键数据快照 / key metrics", data_items))
+
+    if not blocks:
+        return []
+
+    # Render and strictly enforce <= max_lines total
+    def _render(blk_list: list[tuple[str, list[str]]]) -> list[str]:
+        res = ["## 速览 / overview", ""]
+        for heading, items in blk_list:
+            if not items:
+                continue
+            res.append(heading)
+            res.extend(items)
+            res.append("")
+        return res
+
+    rendered = _render(blocks)
+    # Trim from the lowest-priority block backwards if over budget
+    while len(rendered) > max_lines and blocks:
+        trimmed = False
+        for i in range(len(blocks) - 1, -1, -1):
+            if len(blocks[i][1]) > 1:
+                blocks[i][1].pop()
+                trimmed = True
+                break
+        if not trimmed:
+            blocks.pop()
+        rendered = _render(blocks)
+    return rendered
+
+
 def build_context(
     info: dict,
     tr: list[dict],
@@ -2085,6 +2575,7 @@ def build_context(
     *,
     lyrics_info: dict | None = None,
     ocr_meta: dict | None = None,
+    ocr_raw_rows: list[dict] | None = None,
 ) -> Path:
     """Write the pack a model reads: what it is, what is said, what the room thinks."""
     header_lines: list[str] = []
@@ -2107,6 +2598,11 @@ def build_context(
     if info.get("description"):
         header_lines.append("## 简介 / description\n")
         header_lines.append(info["description"].strip() + "\n")
+
+    raw_rows_for_meta = ocr_raw_rows if ocr_raw_rows is not None else ((ocr_meta.get("raw_rows") if ocr_meta else None) or [])
+    dm_preview_windows = aggregate_danmaku(dm, max_lines=None)["windows"] if dm else []
+    overview_lines = _build_overview(info, raw_rows_for_meta, ocr_rows, dm_preview_windows, max_lines=35)
+    glossary_lines = _build_glossary(info, raw_rows_for_meta, tr, max_items=20)
 
     tr_lines: list[str] = []
     if tr:
@@ -2208,7 +2704,7 @@ def build_context(
     if dm:
         # 计算非弹幕正文总行数，按 D <= other // 3 兜底保证弹幕（含高频弹幕）占比 <= 25%
         other_line_count = sum(
-            s.count("\n") + 1 for s in (header_lines + tr_lines + ocr_lines + lyrics_lines + frame_lines)
+            s.count("\n") + 1 for s in (header_lines + overview_lines + glossary_lines + tr_lines + ocr_lines + lyrics_lines + frame_lines)
         )
         max_dm_lines = (other_line_count // 3) if len(dm) >= 100 else None
         agg = aggregate_danmaku(dm, max_lines=max_dm_lines)
@@ -2236,7 +2732,7 @@ def build_context(
                     dm_lines.append(f"- 「{it['text']}」×{it['count']}")
                 dm_lines.append("")
 
-    lines = header_lines + tr_lines + ocr_lines + lyrics_lines + dm_lines + frame_lines
+    lines = header_lines + overview_lines + glossary_lines + tr_lines + ocr_lines + lyrics_lines + dm_lines + frame_lines
     path = outdir / "context.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
@@ -2270,6 +2766,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="ignore cached artifacts and force a full pipeline rerun")
     ap.add_argument("--rebuild", action="store_true",
                     help="offline rebuild: read existing meta/transcript/danmaku/ocr_raw from output dir and rewrite context.md")
+    ap.add_argument("--no-initial-prompt", action="store_true",
+                    help="disable auto Whisper initial_prompt built from title/description")
+    ap.add_argument("--initial-prompt", default=None,
+                    help="explicit Whisper initial_prompt override")
     args = ap.parse_args(argv)
 
     raw_source = args.url
@@ -2341,7 +2841,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             ocr_rows = ocr_meta["rows"]
 
-        ctx = build_context(info, tr, dm, frame_info, ocr_rows, workdir, ocr_meta=ocr_meta)
+        ctx = build_context(
+            info, tr, dm, frame_info, ocr_rows, workdir,
+            ocr_meta=ocr_meta,
+            ocr_raw_rows=(ocr_raw["rows"] if ocr_raw else []),
+        )
         log(f"rebuild done -> {ctx}")
         print()
         print(f"  context : {ctx}")
@@ -2373,7 +2877,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     info = bundle["info"]
 
-    initial_prompt_hash = ""
+    if args.no_initial_prompt:
+        initial_prompt = ""
+        hotwords = ""
+    elif args.initial_prompt is not None:
+        initial_prompt = args.initial_prompt.strip()
+        hotwords = ""
+    else:
+        initial_prompt = _build_initial_prompt(info)
+        hotwords = _build_hotwords(info)
+    initial_prompt_hash = _hash_prompt(f"{initial_prompt}|{hotwords}" if (initial_prompt or hotwords) else "")
+
     tr_path = workdir / "transcript.json"
     tr_cache = cache_meta.get("transcript") or {}
     tr_hit = (
@@ -2392,13 +2906,23 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raw = to_raw(bundle["audio"], workdir)
         lang = None if args.lang == "auto" else args.lang
-        tr, lang_info = transcribe(raw, workdir, model_name=args.model, model_dir=args.model_dir, lang=lang, device=args.device)
+        tr, lang_info = transcribe(
+            raw,
+            workdir,
+            model_name=args.model,
+            model_dir=args.model_dir,
+            lang=lang,
+            device=args.device,
+            initial_prompt=initial_prompt or None,
+            hotwords=hotwords or None,
+        )
         if lang_info.get("language"):
             info["detected_language"] = lang_info["language"]
             info["language_probability"] = lang_info["probability"]
         cache_meta["transcript"] = {
             "model": args.model,
             "lang": args.lang,
+            "initial_prompt": initial_prompt,
             "initial_prompt_hash": initial_prompt_hash,
             "detected_language": lang_info.get("language") or "",
             "language_probability": lang_info.get("probability"),
@@ -2489,7 +3013,13 @@ def main(argv: list[str] | None = None) -> int:
                 }
 
     _save_cache_meta(workdir, cache_meta)
-    ctx = build_context(info, tr, dm, frame_info, ocr_rows, workdir, lyrics_info=lyrics_info, ocr_meta=ocr_meta)
+    ocr_raw_rows_final = (ocr_meta.get("raw_rows") if ocr_meta else None) or []
+    ctx = build_context(
+        info, tr, dm, frame_info, ocr_rows, workdir,
+        lyrics_info=lyrics_info,
+        ocr_meta=ocr_meta,
+        ocr_raw_rows=ocr_raw_rows_final,
+    )
 
     log(f"done -> {ctx}")
     print()

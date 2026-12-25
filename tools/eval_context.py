@@ -107,11 +107,13 @@ def parse_context(path: Path) -> dict:
         tr_entries.append({"start": t, "end": t + 3.0, "text": txt})
 
     sec_counts = {k: len(v) for k, v in sec_lines.items()}
+    ocr_section_text = "\n".join(sec_lines.get("画面文字", []))
     return {
         "path": path,
         "bytes": total_bytes,
         "lines": total_lines,
         "raw_text": raw_text,
+        "ocr_section_text": ocr_section_text,
         "sec_counts": sec_counts,
         "ocr_entries": ocr_entries,
         "tr_entries": tr_entries,
@@ -216,8 +218,8 @@ def report_single(sample_dir: Path, *, must_keep: list[str]) -> None:
     print(f"OCR entries  : {len(info['ocr_entries'])}")
     print(f"OCR/TR dup   : {ov_hits}/{ov_total} ({ov_ratio * 100:.1f}%)")
     if must_keep:
-        hits, total, missed = check_retention(must_keep, info["raw_text"])
-        print(f"Must-keep    : {hits}/{total} ({_pct(hits, total)})")
+        hits, total, missed = check_retention(must_keep, info["ocr_section_text"])
+        print(f"Must-keep    : {hits}/{total} ({_pct(hits, total)}) [in 画面文字]")
         if missed:
             print(f"  Missed     : {', '.join(missed)}")
 
@@ -246,7 +248,7 @@ def report_compare(
     entry_comp = ((b_ocr_n - a_ocr_n) * 100.0 / b_ocr_n) if b_ocr_n else 0.0
 
     auto_tokens = extract_data_tokens(b["ocr_entries"])
-    auto_hits, auto_tot, auto_missed = check_retention(auto_tokens, a["raw_text"])
+    auto_hits, auto_tot, auto_missed = check_retention(auto_tokens, a["ocr_section_text"])
 
     raw_blocks = None
     if ocr_raw_path and ocr_raw_path.is_file():
@@ -271,8 +273,8 @@ def report_compare(
     if auto_tot:
         print(f"| Auto numeric/metric retention | {auto_tot}/{auto_tot} | {auto_hits}/{auto_tot} ({_pct(auto_hits, auto_tot)}) | - |")
     if must_keep:
-        mk_hits, mk_tot, mk_missed = check_retention(must_keep, a["raw_text"])
-        print(f"| Must-keep retention | {mk_tot}/{mk_tot} | {mk_hits}/{mk_tot} ({_pct(mk_hits, mk_tot)}) | - |")
+        mk_hits, mk_tot, mk_missed = check_retention(must_keep, a["ocr_section_text"])
+        print(f"| Must-keep retention (画面文字) | {mk_tot}/{mk_tot} | {mk_hits}/{mk_tot} ({_pct(mk_hits, mk_tot)}) | - |")
         if mk_missed:
             print(f"\nMissed must-keep items: {', '.join(mk_missed)}")
     if auto_missed:
